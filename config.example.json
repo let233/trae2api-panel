@@ -49,6 +49,10 @@
     "ttl": "30m",
     "gc_interval": "5m"
   },
+  "models": {
+    "disabled": [],
+    "aliases": {}
+  },
   "prompt": {
     "mode": "passthrough",
     "text": ""

@@ -299,7 +299,7 @@ func TestMapModelDisplayNameCaseInsensitive(t *testing.T) {
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) { return 200, "", false })
 	h := NewHandler(Config{Pool: testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999}), Upstream: up})
 	for in, want := range map[string]string{"GLM-5.2": "glm-5.2", "Kimi-K2.6": "kimi-k2.6", "GLM-5.3": "glm-5.3"} {
-		got, err := h.mapModel(in, auth.RealmCN)
+		got, err := h.mapModel(in, auth.RealmCN, false)
 		if err != nil || got != want {
 			t.Errorf("mapModel(%q) = %q, %v; want %q", in, got, err, want)
 		}

@@ -21,6 +21,11 @@ func extractJSFunc(t *testing.T, src, name string) string {
 	if i < 0 {
 		t.Fatalf("app.js 里找不到 function %s", name)
 	}
+	// async 函数的关键字在 "function" 前面：不带上去抠出来就是一段非法代码
+	// （await is only valid in async functions），报错还指向被抠出来的函数体。
+	if strings.HasPrefix(src[max(0, i-6):i], "async ") {
+		i -= 6
+	}
 	j := strings.Index(src[i:], "\n}\n")
 	if j < 0 {
 		t.Fatalf("%s 的收尾大括号没找到", name)
@@ -45,6 +50,8 @@ func TestUsageChartSVG(t *testing.T) {
 const assert = require('assert');
 ` + extractJSFunc(t, src, "usagePointTime") + "\n" +
 		extractJSFunc(t, src, "fmtShortTok") + "\n" +
+		extractJSFunc(t, src, "cacheTotals") + "\n" +
+		extractJSFunc(t, src, "cacheState") + "\n" +
 		extractJSFunc(t, src, "usageChartSVG") + `
 assert.strictEqual(fmtShortTok(1234), '1.2k');
 assert.strictEqual(fmtShortTok(1000000), '1.0M');
@@ -74,7 +81,8 @@ assert.ok(!noCache.includes('hitline') && !noCache.includes('hitdot'),
   '上游没报缓存字段时不该出现命中率线/点（不能拿 0 当 0%）');
 const half = usageChartSVG([
   { t: '2026-09-25T15', prompt_tokens: 100, completion_tokens: 1, total_tokens: 101, cache_hit_tokens: 100, cache_samples: 1 },
-  { t: '2026-09-25T16', prompt_tokens: 100, completion_tokens: 1, total_tokens: 101, cache_hit_tokens: 0, cache_samples: 1 },
+  // 这一片是「缓存开着但没命中」：命中 0 但有写入 → 仍在 on 态，落在 0% 基线上（off 态不画线）。
+  { t: '2026-09-25T16', prompt_tokens: 100, completion_tokens: 1, total_tokens: 101, cache_hit_tokens: 0, cache_write_tokens: 40, cache_samples: 1 },
 ]);
 assert.strictEqual((half.match(/<polyline class="hitline"/g) || []).length, 1, '两个有数据的点成一段线');
 assert.ok(half.includes('cy="12.0"'), '100% 命中贴顶线 (PT=12): ' + half.match(/cy="[\d.]+"/g));

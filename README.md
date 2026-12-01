@@ -16,6 +16,13 @@
   <img alt="License" src="https://img.shields.io/badge/License-MIT-green?style=flat-square">
 </p>
 
+<p align="center">
+  <a href="https://github.com/let233/trae2api-panel/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/let233/trae2api-panel?style=flat-square&label=release"></a>
+  <a href="https://github.com/let233/trae2api-panel/actions/workflows/go-binaries.yml"><img alt="go-binaries" src="https://img.shields.io/github/actions/workflow/status/let233/trae2api-panel/go-binaries.yml?style=flat-square&label=go-binaries"></a>
+  <a href="https://github.com/let233/trae2api-panel/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/let233/trae2api-panel?style=flat-square"></a>
+  <a href="https://github.com/let233/trae2api-panel"><img alt="Repo" src="https://img.shields.io/badge/repo-let233%2Ftrae2api--panel-181717?logo=github&style=flat-square"></a>
+</p>
+
 ---
 
 > **本项目是 [Sliverkiss/traework2api](https://github.com/Sliverkiss/traework2api) 的延续分支**。
@@ -66,17 +73,73 @@ Traework2API 是一个自托管的 **OpenAI 兼容反向代理网关**，把 Tra
 | ✂️ **截断自动续写** | SOLO 单次输出有硬上限（按变体不同：32000 / 16000），而 `done` 仍假报 `finish_reason:"stop"`。网关识别「本段撞了该模型的 cap 且是纯文本」后用「已输出内容作 assistant + 续写指令」补发同模型请求，帧接进同一条流：客户端只看到一个 `stop`、正文连续，usage 跨段求和 |
 | 🧵 **断流四条防线** | 首帧 1.5s 心跳（客户端 3~4s 会自己断连）、心跳不堵换号、已提交流的错误降级成协议内 error 帧、传输层断链先补 `finish_reason=length` 再上抛；另有「停在预告句上」的救援续写（等用户拍板时不救）与非流式同口径。判据与边界见[下文](#断流的另外四条防线) |
 | ⏰ **定时任务** | 多时点自动签到（`schedule.checkin_hours`）、周期余额刷新、多时点**无条件**全账号刷新 token（不看剩余有效期，refreshToken 轮换落盘）、手动批量签到（`signin.sh`）与积分查询（`credit.sh`），各类独立开关 |
-| 🧲 **会话粘性** | 同一会话的多轮请求粘同一账号（命中上游 prompt 缓存），失败自动解绑 |
-| 📊 **可观测** | 按「时间片 × 账号 × 模型」记请求数 / 失败数 / token / 延迟的调用用量台账，面板可查；每请求一行表格日志（TTFB / token / 积分 / 出站形态） |
+| 🧲 **会话粘性** | 同一会话的多轮请求粘同一账号（上游明文通道实测**没有**前缀缓存，见后文；粘性换来的是同会话不漂号，上下文/风控更稳），失败自动解绑 |
+| 📊 **可观测** | 按「时间片 × 账号 × 模型」记请求数 / 失败数 / token / 延迟 / 缓存写入 / 本地估算命中的台账；每请求一行表格日志（TTFB / token / 缓存两列 / 出站形态），**积分不按请求编**——上游不报单请求积分，账号额度才是真值 |
 | 💬 **系统提示词改写** | `passthrough` / `custom` / `append` 三态，出站前替换或追加 |
-| 🔑 **凭证直加（Token 为主凭证）** | 粘一串 `cloudIdeJwt` 就落盘进池，**全程不换票**；`refreshToken` 有就存、没有也照加。理由见[本次更新](#本次更新v20261212031)——换票成不成功根本不是「这个号能不能用」的判据 |
+| 🎛 **模型开关与别名** | 每条模型（**含 `-max` 大窗口档**）一个独立开关：关掉的既不进 `/v1/models`，调用直接 400；别名映射把客户端写死的 `gpt-4o` / `claude-*` 落到真模型上。都在面板里点，存进 `config.json`，保存即生效 |
+| 💯 **积分只认账号真值** | 上游流里没有积分字段，唯一真值是账号额度差值（`internal/usage/credit.go`）；请求粒度的单价估算已整块删除，模型 / 时段维度按 `credit_rate × token` 分摊并明确标注为分摊 |
+| 🔑 **凭证直加（Token 为主凭证）** | 粘一串 `cloudIdeJwt` 就落盘进池，**全程不换票**；`refreshToken` 有就存、没有也照加。理由见[本次更新](#本次更新v2026122433)——换票成不成功根本不是「这个号能不能用」的判据 |
 | 🧬 **设备身份随票落盘** | 客户端 1.107.x 起换票要 `DeviceInfo`(12 项) + `DeviceProof`（EC P-256 签名），而 refreshToken **绑死在签发它的那套设备上**（换 device_id / 换密钥一律 `20403 Token device not match`）。密钥对与机器标识随凭证同生共死：登录时生成、每次换票复用、落盘与导出都带上 |
 | 📦 **批量导入 / 导出** | 认三家具代表性的备份形状（`{accounts:[…]}` / `pool.json` v1.x / `cloudIdeJwt`）+ 本仓嵌套凭证，多选文件 / 拖放 / 粘贴，选完自动解析预览、后台作业带进度；导出四种格式，四种都能再次导入 |
 | 🖥️ **Web 管理面板** | 内嵌单页面板（明暗主题 + ≤760px 手机抽屉导航）：账号池运维 / **模型测速** / 模型列表（按通道分列）/ 积分构成 / 用量与请求记录 / 在线改配置（**全量热生效，没有「改了要重启」的字段**），见 [管理面板](#管理面板) |
 
-## 本次更新（v2026.12.1.2031）
+## 本次更新（v2026.12.2.433）
 
-### 新增功能
+### 本轮（相对 v2026.12.1.2031）
+
+这轮的重点是**把三个一直说不清的口径说清**：模型能不能用、缓存命中多少、积分到底花了多少。
+
+- **模型开关与别名（`internal/server/model_settings.go`，面板「模型」页）**
+  每条模型一个独立开关，**`-max` 大窗口档也是单独一条**：键是公开名去掉地区前缀、保留 `-max` 后缀
+  （`cn:glm-5.2` 与 `cn:glm-5.2-max` 各关各的），客户端写 `<模型>-max` 与写 `max_context:true` 落在同一个开关上。
+  关掉的模型 `/v1/models` 不再列出，调用直接 400 `model "…" is disabled`（不是 `unknown model`——两者该分得开：
+  前者是「本网关不提供」，后者是「表里没有」）。
+  三处容易写错的地方：① 开关表用 `atomic.Pointer` 整份替换，读侧无锁（请求热路径每帧都查）；
+  ② `resolveKnownModel` 必须遍历**全量**目录而不是过滤后的 `/v1/models` 视图，否则被关的模型解析失败会兜到
+  内置别名表上，关掉的名字又活了；③ 面板拿的目录同样是全量的（`ModelCatalog`），过滤后的目录会让关掉的卡片从
+  面板消失，那个开关就再也打不开。
+  别名（客户端把 `claude-*` / `gpt-4o` 写死在配置里）从代码里的静态表变成**配置里的一张映射**：卡片底部一行输入框，
+  一行一个模型各管各的，配过描绿边；映射表**优先于**真名解析与内置别名表。开关与映射整份 POST
+  `/panel/api/models/settings`，落 `config.json` 的 `models` 段，保存即生效。
+- **缓存命中：上游不给，就本地估（`internal/server/local_cache.go`）**
+  上游明文通道**根本不报**缓存字段——跨 3 个版本、6 个模型、3 档 TLS 指纹、同账号粘性会话实测
+  `cache_read_input_tokens` / `cache_creation_input_tokens` 恒 0、`prompt_cache_pool_record` 恒 `null`，
+  body 里塞 `session_id` / `prompt_cache_key`、头里加 `x-prompt-cache-key` 全部无效（缓存池只在加密体通道里）。
+  所以只在**同账号 + 同会话键**下比 messages 的**有序前缀**：逐条规范化 JSON（解码再编码，键序与空白归一）字节
+  相等才算命中，任何一条不同即断；命中量 = 本轮 `prompt_tokens` × (共享前缀字节 / 本轮 messages 总字节)，
+  夹在上一轮与本轮 `prompt_tokens` 之间；TTL 30 分钟、最多 2048 条快照。新会话 / 没有会话键 / 上游没报
+  prompt token 一律记「**无样本**」（面板出 `—`），不是 0% 命中。
+  新增的 `CW`/`CWN` 列（缓存**写入**量）留着当对照：写入长期是 0 而命中长期是 0，才说明这条通道真的没启用缓存，
+  而不是我们读错了字段。
+- **真实积分：删掉单价估算（`internal/usage/credit.go`，删除 `pricing.go`）**
+  积分记在**账号**上、不记在请求上（`token_usage` 帧里没有积分字段，2026-10 与 2026-12 两次
+  `TestProbeLiveBilling` 同一结论）。「按官方单价推算」那份数看着像真值，实际模型未收录就漏算、上游改价就算错，
+  整块删掉。改成**账号额度差值**：每次额度查询（调度器周期刷新与面板「刷新额度」两条路都会走到）落一条采样，
+  窗口积分 = 「窗口末最近一条已用量」−「窗口起点之前最近一条已用量」，不留任何单价假设。落盘格式升到 **v3**——
+  v2 及更早记的是 `Total-Remain` 的整数差，一条小请求只扣 `0.0003` 分会被截成 0，拿这种 0 当基线会把后续窗口
+  整体抬高，所以读到老台账直接丢弃采样、从带小数的那一次重来（宁短一段也不虚报）。
+  展示分两种口径，由 `credits_measured` / `credits_allocated` 两个标记区分：账号维度与总计是差值真值；
+  模型 / 时段维度把真值按 `credit_rate × (prompt + completion)` 加权分摊（同一份 token 在不同模型上扣的积分
+  差一个量级，按 token 平摊会把比例摊反），且**分摊基数只算本网关有流量的账号**——额度是账号级真值，同一个号
+  很可能在别的客户端里也在烧（实测 6 分钟内网关只发了几次请求，却有 5 个号的已用量在涨）。两者都 false = 还没
+  采样，面板显示 `—`，不填 0。采样回调挂在 `pool.SetBalanceHook` 上、在**池锁之外**执行：回调要写用量台账、
+  自己取一把锁并排序，持锁执行会拖住额度刷新期间的取号，重入还会死锁。
+- **请求记录不再有积分列，多出缓存两列**
+  上游不报单请求积分，把分摊数贴在每一行上，用户只会把它当账单。行内改为 `缓存写入` 与 `本地估算命中`
+  （鼠标悬停写明口径），积分只留在账号与总计两个维度。本地估算命中同时并入 `cache_hit_tokens` —— 只记上游那个
+  恒 0 的值，miss 会把本地已复用的那段再算一遍，命中率被系统性压低。
+- **两处会把面板拖慢的 O(n²)**
+  账号池概览的用量回填是双层循环（每 5 秒轮询一次，号一多就退化），改成 uid→行号索引、复用同一份 `List`；
+  用量快照对每个桶都 `time.ParseInLocation` 一次时间片字符串，上万桶时解析本身成了开销，改成按 scope 记忆
+  （解析失败的脏 scope 单独记，行为与逐桶解析完全一致）。
+- **仓库迁到 `let233/trae2api-panel` 后的地址修正**：镜像名从上游 owner 改成 `ghcr.io/let233/trae2api-panel`，补上 `docker pull` 直达命令；顶部加 release / CI / stars 三个动态徽章，badge 跟仓库走，不再手写版本串。
+- **新增「预编译二进制」入口**：Release 包里已经含 `tw2api`、`config.example.json` 与 README，解压就能跑，不需要 clone、不需要 Go、不需要 Docker——原先只有「Docker」和「本机 `go build`」两条路，对只想要个二进制的人绕远了。
+- **内置 `client_id` 拼写修正**：上一版 README 把 `ono9krqynydwx5` 抄成了 `ono9krqydwx5`（少一个 `ny`）。这种串写错不会当场报错，只会让「留空就当内置档」悄无声息地变成一个不存在的档，换票恒 `10101`——现已与源码、面板占位符三处对齐。
+- **补「更新记录」表**：README 只留一份随时会变长的「本次更新」，翻历史版本改了什么都得去看 commit。
+
+下面两节是首版（`v2026.12.1.2031`）的功能与修复清单，代码本身没动，原样留档。
+
+### 首版新增功能（v2026.12.1.2031）
 
 - **凭证直加：Token 就是主凭证（`internal/panel/credential_add.go`）**
   加号不再是「拿 refreshToken 去换票」这一条路。粘贴一串 `cloudIdeJwt` 直接落盘进池，**全程不调用任何换票接口**，与参考实现 [Trae2api-cn](https://github.com/autumnsentiment/Trae2api-cn) 的 `src/auth.py:1760 add_account` 同一口径。
@@ -99,7 +162,7 @@ Traework2API 是一个自托管的 **OpenAI 兼容反向代理网关**，把 Tra
 - **手机可用的抽屉导航**
   ≤760px 时侧栏收成抽屉（遮罩 + `aria-expanded` + `body.nav-open` 锁滚动），面板在手机上不再是「挤成一条」的桌面布局。
 
-### 修复
+### 首版修复（v2026.12.1.2031）
 
 - **`refreshToken` 被空值覆盖（真事故）**：用别的键名（`refresh_token` / `refresh` / `rt`）导进来的凭证解析出空票，一次签到成功后 `SaveAtomic` 就把盘上唯一那枚票覆盖成 `""`，这个号从此永久「no refreshToken」——而用户翻文件明明看得到票。现在落盘前先与盘上那份对齐（`adoptDiskSecretsLocked`）：内存里为空的字段**不许**抹掉盘上非空的值；只有用户显式要求（`DropRefreshToken`）才允许扔掉那枚死票，且本次落盘不许从盘上把它复活。
 - **启动即下线「只有 accessToken」的号**：加号改成 Token 直存之后，这种号是**正常号**（ug 族接口只认 `Authorization` 里的 Cloud-IDE-JWT），不再扫、不再自动下线——否则刚从面板加进来的号会被自己踢出池子。
@@ -118,10 +181,37 @@ Traework2API 是一个自托管的 **OpenAI 兼容反向代理网关**，把 Tra
 - **余额循环「关了再开要重启」**：改成停掉 ticking 但保持存活，等热改把它重新打开——直接退出 loop 就再也没人能把它拉起来。
 - **模型列表搜索搜不到能力**：能力改成可搜胶囊（上游那一列 `reasoning_model` 每行都一样，拆成能扫的胶囊才有信息量，否则搜「视觉」搜不到）；通道由筛选器变成列，**不跨通道去重**——同一模型两条线都可用时两列各出现一次，这正是「这条线现在有哪些模型」要回答的事。
 
+## 更新记录
+
+| 版本 | 时间（上海） | 主要内容 |
+|---|---|---|
+| **v2026.12.2.433** | 2026-12-02 04:33 | 模型开关与别名（面板里点、保存即生效）、本地前缀命中估算（上游明文通道不报缓存字段）、真实积分改为账号额度差值（删除单价估算）、请求记录去积分列并加缓存两列、两处 O(n²) 修复；另含仓库地址修正 / 预编译二进制入口 / `client_id` 拼写修正 |
+| v2026.12.1.2031 | 2026-12-01 20:31 | 凭证直加（Token 为主凭证）、换票设备身份、批量导入导出、模型测速页、积分构成页、配置全量热生效，另有 14 项修复 |
+
+更早的提交记录看 [`git log`](https://github.com/let233/trae2api-panel/commits/main)；每个版本的二进制与校验和在 [Releases](https://github.com/let233/trae2api-panel/releases)。
+
 ## 快速开始
 
-### Docker
+### 预编译二进制（最快，不需要 clone / Go / Docker）
 
+到 [Releases](https://github.com/let233/trae2api-panel/releases/latest) 下对应包：
+
+```bash
+# linux amd64 为例；windows 下是 .zip，换成解压即可
+V=v2026.12.2.433
+curl -LO https://github.com/let233/trae2api-panel/releases/download/$V/traework2api-panel-$V-linux-amd64.tar.gz
+curl -LO https://github.com/let233/trae2api-panel/releases/download/$V/checksums.txt
+sha256sum -c checksums.txt --ignore-missing      # 只校验已下载的那个包
+tar xzf traework2api-panel-$V-linux-amd64.tar.gz  # 内含 tw2api / config.example.json / README.md
+cp config.example.json config.json
+mkdir -p auths data
+# 编辑 config.json 填 api_key
+./tw2api                                          # → :7864，面板在 /panel/
+```
+
+包里的 `tw2api` 已剥离符号并注入版本号（面板「概览」显示的就是它），`config.example.json` 与本文件同版；升级 = 换掉二进制，`config.json` / `auths/` / `data/` 原地保留。
+
+### Docker
 ```bash
 # 1. 准备凭证目录（放 trae-*.json）
 mkdir -p auths data
@@ -131,7 +221,8 @@ cp config.example.json config.json
 # 编辑 config.json，给 api_key 填一个自己的随机密钥（留空 = 不鉴权，仅本机可访问）
 
 # 3. 启动
-docker compose up -d --build
+docker compose up -d --build      # 本地构建；只是跑起来可以省掉 --build 直接拉 ghcr 镜像
+#   拉到的是多架构镜像：docker pull ghcr.io/let233/trae2api-panel:latest
 
 # 4. 验证
 curl http://127.0.0.1:7864/healthz          # → ok
@@ -178,7 +269,7 @@ Trae 登录页强制回调 `127.0.0.1`，但浏览器与服务器不需要同机
 **换票不再是加号的必经之路**（2026-12-01 起）：`cloudIdeJwt` 本身就是凭证，面板「添加账号」
 粘一串就落盘进池，`refreshToken` 有就存、没有也照加。旧实现必换票，导致「只拿到 Token」和
 「RT 已被轮换」的号一个都加不进来 —— 实测那批号的 `ExchangeToken` 回 `401 / 20101`，而同一枚
-`cloudIdeJwt` 的签到与额度接口都是 `200`。理由与边界见[本次更新](#本次更新v20261212031)。
+`cloudIdeJwt` 的签到与额度接口都是 `200`。理由与边界见[本次更新](#本次更新v2026122433)。
 
 **`ClientID` 与账号强绑定，别改**（2026-10-15 实测）：`refresh token` 是**按 `ClientID` 铸**的，
 换票时两者必须同档，跨档一律 `10101 无效参数`（2×2 全交叉矩阵在两个 host 上、正序倒序各跑一遍，
@@ -208,6 +299,7 @@ go build -o tw2api ./cmd/server
 | `upstream` | 超时三元组（短请求 / 首字节 / 流内空闲）+ `user_agent` / `client_version` 覆盖 |
 | `pool` | 在途限额、熔断、降权、闲置补偿、快过期窗口 |
 | `session_sticky` | 会话粘性开关 / TTL / GC 周期 |
+| `models` | `disabled`（关掉的模型名，去地区前缀、保留 `-max`）+ `aliases`（客户端名 → 真模型）；面板「模型」页改，保存即生效 |
 | `prompt` | 系统提示词改写模式与正文（`text` 优先，`file` 只作老配置兜底） |
 
 全部项可用 env 覆盖：`TW2A_LISTEN` / `TW2A_AUTH_DIR` /
@@ -241,8 +333,9 @@ git tag "v$VERSION" && git push origin "v$VERSION"
   交叉编译，产物只进 artifact；打 `v*` tag → 同一个版本号注入 `-X main.appVersion=`（面板
   「概览」显示它），打包成 `traework2api-panel-v<版本>-<系统>-<架构>.zip|tar.gz`（含
   `config.example.json` 与 README）挂到 Release，另附 `checksums.txt`。
-- **`docker-ghcr.yml`**：多架构（amd64/arm64）镜像推 `ghcr.io/misakano7545/traework2api-panel`，
-  main 推 `latest` / `main` / `sha-xxxxxx`，PR 只构建不推送。
+- **`docker-ghcr.yml`**：多架构（amd64/arm64）镜像推 `ghcr.io/let233/trae2api-panel`
+  （`docker pull ghcr.io/let233/trae2api-panel:latest`），main 推 `latest` / `main` / `sha-xxxxxx`，
+  PR 只构建不推送。
 - 源码里 `appVersion` 默认 `dev`（本地 `go build` 与 Docker 镜像里都是 dev），只有 CI 发版会
   注入真实版本号；不要手改它。
 
@@ -457,6 +550,30 @@ access token 活 14 天，只在「过期前 24h」刷等于 refresh token 链�
 没有这一步就是每天自毁一批好号。真被判死的号用面板「启用」（`POST /panel/api/accounts/{uid}/enable`）
 清掉禁用标记与冷却直接复池，不必再「移除 + 重登」。
 
+## 积分：账号额度是真值，不是单价估算
+
+上游把积分记在**账号**上、不记在请求上：整条对话流的事件只有 `done / extra_info / metadata / output / timing_cost / token_usage`，
+没有积分字段，也没有单请求账单（`TW2A_PROBE_CHAT=1 go test ./internal/upstream -run TestProbeLiveBilling -v`，2026-10 与 2026-12 两次实测同一结论）。
+原先按官方单价推算的那套（`internal/usage/pricing.go`）已整块删除——模型未收录时它漏算，上游改价时它算错，给的数看着却像个真值。
+
+现在的口径只有一种真值（`internal/usage/credit.go`）：
+
+- **采样**：每次额度查询落一条 `SampleCredit(uid, used, unit, at)`，`used` 取上游回的小数已用量（实测 4 位，如 `0.0003`）；
+  同值 10 分钟内去重，每账号最多 4000 条（≈14 天 @5 分钟）。调度器的周期刷新与面板「刷新额度」两条路径都会走到这里。
+- **窗口积分** = 每账号「窗口末最近一条已用量」−「窗口起点之前最近一条已用量」。没有单价、没有倍率假设，上游改价不影响这个数。
+- **落盘版本 3**：v2 及更早记的是 `Total-Remain` 的整数差，一条小请求只扣 `0.0003` 分会被截成 0，拿这种 0 当基线会把
+  后续窗口整体抬高。读到老版本台账直接丢弃采样、从带小数的那一次重新开始——宁短一段，也不虚报。
+- **两种展示口径**（响应里是 `credits_measured` / `credits_allocated` 两个布尔）：
+  - 账号维度与总计 = 上面的差值，**真值**；
+  - 模型 / 时段维度 = 把真值按 `credit_rate × (prompt + completion)` 加权分摊。同一份 token 在不同模型上扣的积分差一个量级
+    （专家模型见[下文](#专家模型advisortool)，实测 6.7 倍），按 token 平摊会把比例摊反。
+  - 分摊基数只算**本网关有流量**的账号：额度是账号级真值，同一个号很可能在别的客户端里也在烧（实测 6 分钟内网关只发了几次请求，
+    却有 5 个号的已用量在涨），把那部分摊到我们的模型行上会让「模型积分」凭空变大；总计照样是全账号真值。
+  - 两个标记都 false = 还没采到样本，面板显示 `—`，不填 0。
+- **采样回调在池锁之外**（`pool.SetBalanceHook`）：回调要写用量台账、自己取一把锁并排序，在池锁里执行会拖住额度刷新期间的取号，
+  回调内再调 `Pool` 会重入死锁。余额里 `Used`（小数原值）优先，没有则回退 `Total-Remain` 的整数差，`unit=="usd"` 的号改用美元已用量、
+  且只记录不参与积分窗口。
+
 ## 管理面板
 
 浏览器打开 `http://127.0.0.1:7864/panel/`。页面和 `app.js` 不用密钥；`/panel/api/*` 与 `/v1`
@@ -469,10 +586,10 @@ access token 活 14 天，只在「过期前 24h」刷等于 refresh token 链�
 | 页面 | 做什么 |
 |---|---|
 | **账号池** | 分页 / 搜索 / 多选 / 批量（10 个一片提交并报进度）、一键勾选已禁用号、签到状态只读查询、单号刷票、凭证预览（只回 token 前缀与长度）、换指纹（9074 设备维度风控）、导入 / 导出、积分到期提醒（默认露最近 3 个号） |
-| **模型** | 按上游 `function` 分列（`solo_work_lite`=Work / `solo_coder`=Coder），能力做成可搜胶囊，倍率与限免照上游原值；不跨通道去重 |
+| **模型** | 按上游 `function` 分列（`solo_work_lite`=Work / `solo_coder`=Coder），能力做成可搜胶囊，倍率与限免照上游原值；不跨通道去重；卡片右侧滑块 = 启用 / 停用（每条模型各自一个，`-max` 档也在内），卡片底部「别名」= 客户端可用的模型名 |
 | **模型测速** | 打本进程自己的 `/v1/chat/completions`（**走完整链路**：鉴权 / 地区前缀 / 模型改写 / 账号轮询 / SSE 聚合），文本与工具两模式、超时、`max_context`、思考档位；串行跑、逐条进度 |
 | **积分构成** | 余额=若干积分包之和：按来源归并、按 UID 稳定配色、到期分布 + 紧迫度、逐包明细（正余额展开、已用完折叠）；国内积分与国际美元**分口径不混算** |
-| **用量 / 请求记录** | 时间片 × 账号 × 模型台账 + 维度表 + 按小时序列；每请求一行日志（TTFB / token / 积分 / 出站形态），带时间范围控件 |
+| **用量 / 请求记录** | 时间片 × 账号 × 模型台账 + 维度表 + 按小时序列；列含缓存写入、本地估算命中与真实积分（账号/总计是额度差值，模型/时段是按倍率分摊，悬停区分口径）；每请求一行日志（TTFB / token / 缓存两列 / 出站形态），带时间范围控件 |
 | **配置** | 全量热生效（没有「改了要重启」的字段）；提示词正文直接写文本框，附「填入内置默认」 |
 
 「模型」页按上游 `get_detail_param` 原值列出模型的 `capability`（`model_capability`）与思考
@@ -502,6 +619,34 @@ thinking（上游没有 signature）。缓存命中各按客户端口径回：re
 **usage 口径**：`input_tokens`/`input_tokens_details.cached_tokens` 按各自协议出（Anthropic 口径的
 `input_tokens` **不含**缓存读/写，扣掉 `cache_read_`/`cache_creation_input_tokens`；Responses 出
 `cached_tokens`）；上游没报就不写，不拿 0 冒充「没命中」。
+
+**前缀缓存：明文通道拿不到（2026-12-02 实测；诊断脚本 `internal/upstream/probe_cache_*_live_test.go`，`TW2A_PROBE_CACHE=1 go test ./internal/upstream -run TestProbeCache -v` 才跑）**
+
+- 直连上游、不经网关、明文 body，用同一段 5688 token 的 system 前缀连发两次：两次都是
+  `prompt_tokens=5688, cache_read_input_tokens=0, cache_creation_input_tokens=0`；
+  两次 `event:metadata` 各给一个**新的** `session_id`，`prompt_cache_pool_record` 恒 `null`。
+- 想把会话钉住的字段全试过：body 里 `session_id`（唯一会被**回显**的字段，回显值就是传进去的那串）、
+  `prompt_completion_id`、`metadata{session_id,prompt_completion_id}`、`prompt_cache_pool_record{id}`，
+  以及头 `x-prompt-completion-id` / `x-prompt-cache-key` —— 命中量一次都没变。
+- 加密信封那一层才是分界：`get_detail_param` 的 `model_detail_list[0].encrypted_model_params` 里带着
+  `RequestPin`（24 字节 hex）、`RequestAt`（unix 秒）、`EncryptedStr`（base64，4.4KB 上下，长度不保证 16 对齐）。
+  带上 `x-request-pin` + `x-requested-at` 之后：明文 JSON → `400 {"error":"base64 decode failed"}`；
+  base64(明文 JSON) → `400 {"error":"crypto decrypt failed"}`；把 `EncryptedStr` **原样**当 body →
+  `200`，但解出来没有 `function`，上游报 `[LLMUtilsChat.resolveByUsage] function is empty`。
+  ⇒ 上游只认客户端那套加密体，`RequestPin`/`RequestAt` 是它的伴随头；前缀缓存池只在这条通道里出现。
+- 所以命中量**由网关本地估算**（`internal/server/local_cache.go`）：同一账号 + 同一会话键
+  （`session.ExtractKey`：`metadata.conversation_id` > `conversation_id` > `prompt_cache_key`，都没有
+  就按 system + 首条 user 派生）下，本轮 `prompt_tokens` × (本轮 messages 与上一轮逐条相等的有序前缀
+  在本轮侧的字节占比)，夹在上一轮与本轮 `prompt_tokens` 之间；TTL 30 分钟、最多 2048 条快照。
+  这是**按下发的前缀算的估算值**，不是上游回执：客户端每轮都重发全量 messages 时它才合理，
+  换模型/换账号/改前缀就归零。
+- 面板口径随之写在标题里（`app.js` 的 `cacheTotals`/`cacheSourceNote`）：上游实测 + 本地估算相加，
+  悬停标明「本地估算（同会话已发前缀复用）」。三态保留：**没有样本**（新会话第一轮、旧台账）出 `—`、
+  有样本但一轮没复用出真实的 `0.0%`；不再有「未启用」这个伪装态。
+- 台账另存缓存**写入**量（`CW` / `CWN`，上游 `cache_creation_input_tokens`）：写入长期 0 与命中长期 0 **成对**出现，
+  才说明这条通道确实没启用前缀缓存，而不是字段读错。面板上两者各占一列。
+- 想让命中量变成上游回执，得先复刻那套加密体（见「请求体加密」一节：静态不可复刻）。
+
 
 **截断自动续写**（`internal/upstream/continue.go`，2026-11-10 真号实测）：SOLO 单次输出有硬上限，
 且**按变体不同**（`cn:deepseek-v4.1-flash` 恰在 `completion_tokens=32000` 被切、`glm-5.3__max` 在 16000），
@@ -1198,6 +1343,13 @@ coder 表怎么来的：同一台 agent 主机、同一个 `/api/agent/v3/llm_ut
 国际版的 `X-App-Version-Code` **必须非空**：缺了上游直接 `4001 missing required parameter`（实测），
 代码里由 `identFor()` 按地区给。用量台账暂不区分地区（`workbuddy2api-panel` 有，按需再加一列）。
 
+**面板里的模型开关 / 映射**（`/panel/` → 模型）：**每条模型一个独立开关**（含 `-max` 大窗口档）。
+键是公开名——去掉 `cn:`/`intl:` 前缀、**保留** `-max` 后缀（`cn:glm-5.2` 与 `cn:glm-5.2-max` 是两条），
+所以关掉普通档不影响大窗口档，反之亦然；客户端写 `<模型>-max` 与写 `max_context:true` 落在同一个开关上。
+关掉的模型 `/v1/models` 不再列出，调用直接 400 `model "…" is disabled`（不是 `unknown model`）。
+卡片底部的「别名」输入框把客户端名（`gpt-4o`）挂到这张卡的模型上，与开关一起整份 POST 到
+`/panel/api/models/settings`、落盘 `config.json` 的 `models` 段，保存后立即生效（不用重启）。
+
 ## 目录结构
 
 ```
@@ -1210,11 +1362,12 @@ internal/upstream/ Trae 上游客户端 + SSE 转换
 internal/pool/    账号池（冷却/禁用/积分）
 internal/scheduler/ 定时签到 + token 保活
 internal/server/  三种入站协议（chat / responses / messages）+ 共用请求链路
+                  + local_cache.go（本地前缀命中估算）+ model_settings.go（模型开关 / 别名映射）
 internal/panel/   /panel/ 管理页（go:embed）+ credential_add.go（Token 直加）
                   + accounts_io.go（批量导入/导出）+ modeltest.go（测速接口）
 internal/session/ 会话粘性（会话 → 账号 绑定表）
 internal/prompt/  系统提示词（内置默认 + 文件覆盖 + 改写）
-internal/usage/   调用用量台账（分桶 + 持久化）
+internal/usage/   调用用量台账（分桶 + 持久化）+ credit.go（账号额度采样 = 积分真值）
 login.sh / signin.sh / credit.sh  运维脚本
 auths/            （gitignored）trae-*.json 凭证（含 devicePrivateKey / devicePublicKey）
 data/             （gitignored）state.json 池状态、usage.json 用量台账

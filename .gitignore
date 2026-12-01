@@ -43,3 +43,9 @@ reference_workbuddy2api/
 
 # 逆向抓包工件（含真实 token / 设备号，绝不入库）
 .reverse/
+
+# 本地构建产物（windows 上 go build 会留下 exe 与 ~ 临时文件）
+/trae2api.exe
+/trae2api.exe~
+/tw2api.exe
+/tw2api.exe~

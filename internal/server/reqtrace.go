@@ -32,15 +32,19 @@ type reqTrace struct {
 	Model    string
 	Account  string
 
-	// 以下由 addUsage 累加：多账号重试时 token 相加，积分按单价估算（与用量台账同一套
-	// pricing，见 internal/usage）。上游没报的维度保持零值 —— 零值在 Event 上被 omitempty
-	// 省略，面板显示「—」而不是 0。
+	// 以下由 addUsage 累加：多账号重试时 token 相加。上游没报的维度保持零值 —— 零值在
+	// Event 上被 omitempty 省略，面板显示「—」而不是 0。
+	//
+	// 这里**没有**积分字段：上游不报单请求积分，也没有单请求账单（见 usage/credit.go）。
+	// 积分只有账号级真值，放在用量台账里，请求行不臆造一个分摊数。
 	PromptTokens     int64
 	CompletionTokens int64
 	TotalTokens      int64
-	CacheHitTokens   int64
-	Credit           float64
-	HasCredit        bool
+	// CacheHitTokens 命中 token 合计 = 上游实测 + 本地估算（见 local_cache.go）：
+	// 未命中量由 prompt − 合计推导，只加一半会让 miss 大于 prompt。
+	CacheHitTokens int64
+	// CacheLocalTokens 上面合计里属于本地估算的那部分，单独留一份给展示层标注口径。
+	CacheLocalTokens int64
 
 	// ToolsDeclared / ToolCalls 工具面观测量：声明数与实际调用数。
 	// 声明了工具而一次都没调用的「正常收尾」在客户端看来就是工具停摆，两个数一起才判得出。
@@ -51,8 +55,7 @@ type reqTrace struct {
 // addUsage 把一次出站尝试的用量吸收进本请求的追踪游标。
 //
 // 只吸收上游真报了的维度（Has* 置位）：这些字段在面板上区分「没观测到」与「就是 0」，
-// 无脑累加会把没上报的请求显示成 0 token。积分用 usage.EstimateCredit 估算（上游不报
-// 单请求积分），没收录单价的模型不计分——面板据此显示「—」而不是编一个数。
+// 无脑累加会把没上报的请求显示成 0 token。
 func (t *reqTrace) addUsage(model string, d usage.Delta) {
 	if t == nil {
 		return
@@ -72,13 +75,11 @@ func (t *reqTrace) addUsage(model string, d usage.Delta) {
 	if d.HasCacheHit {
 		t.CacheHitTokens += d.CacheHitTokens
 	}
-	// 零 token 不标「已计价」：EstimateCredit 对 0/0/0 会正常返回 0，标了就等于在面板上
-	// 声称「这次扣了 0 积分」，而实际是这次没有可计价的产出（失败尝试大多如此）。
-	if d.PromptTokens+d.CompletionTokens > 0 {
-		if v, ok := usage.EstimateCredit(model, d.PromptTokens, d.CompletionTokens, d.CacheHitTokens); ok {
-			t.Credit += v
-			t.HasCredit = true
-		}
+	// 本地估算的命中同样计入 CacheHitTokens（miss 由 prompt − 命中推导，只记上游会让
+	// miss 吃掉本地已复用的那段），同时单独累加一份，供面板标注「本地估算」。
+	if d.HasLocalHit {
+		t.CacheHitTokens += d.LocalHitTokens
+		t.CacheLocalTokens += d.LocalHitTokens
 	}
 }
 
@@ -180,20 +181,17 @@ var chatSeq atomic.Uint64
 // 字段都是面板已经展示的同一批：不发请求体、不发凭证、不发上游原始响应。
 // withSource 关闭时不追加 src/ua（与请求归档同一个开关，见 logging.request_client_info）。
 func logChatRow(tr *reqTrace, status int, outcome string, dur time.Duration, withSource bool) {
-	tok, credit := "-", "-"
+	tok := "-"
 	if n := tr.PromptTokens + tr.CompletionTokens; n > 0 {
 		tok = strconv.FormatInt(n, 10)
-	}
-	if tr.HasCredit {
-		credit = strconv.FormatFloat(tr.Credit, 'f', 4, 64)
 	}
 	src := ""
 	if withSource {
 		src = fmt.Sprintf(" | src=%s ua=%q", tr.ClientIP, tr.UA)
 	}
-	log.Printf("| #%03d | %s | %s | %s | %d | tok=%s | credit=%s | dur=%s | rid=%s | out=%s%s",
+	log.Printf("| #%03d | %s | %s | %s | %d | tok=%s | dur=%s | rid=%s | out=%s%s",
 		chatSeq.Add(1), tr.Start.Format("15:04:05"), tr.Model, tr.Account, status,
-		tok, credit, dur.Round(time.Millisecond), tr.ID, outcome, src)
+		tok, dur.Round(time.Millisecond), tr.ID, outcome, src)
 }
 
 // ServeHTTP 在有记录器时给对话路径套追踪，其余路径原样透传。
@@ -246,10 +244,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		PromptTokens:     tr.PromptTokens,
 		CompletionTokens: tr.CompletionTokens,
 		TotalTokens:      tr.TotalTokens,
-		Credit:           tr.Credit,
-		HasCredit:        tr.HasCredit,
 		CacheHitTokens:   tr.CacheHitTokens,
 		CacheMissTokens:  tr.cacheMissTokens(),
+		CacheLocalTokens: tr.CacheLocalTokens,
 		ToolsDeclared:    tr.ToolsDeclared,
 		ToolCalls:        tr.ToolCalls,
 		ClientIP:         tr.ClientIP,

@@ -39,6 +39,13 @@ type Config struct {
 	BindAll bool
 	Logs    *Ring
 	Models  func() []map[string]any
+	// ModelCatalog 模型页目录（全量，**含**被关掉的模型——关了之后就再也点不开，
+	// 所以面板视图不能沿用 /v1/models 那份过滤后的列表）。nil = 退回 Models。
+	ModelCatalog func() []map[string]any
+	// ModelSettings 当前模型开关/映射（面板表单初值）。nil = 不显示开关与映射表单。
+	ModelSettings func() ModelSettings
+	// SaveModelSettings 保存并立即生效；返回非阻塞告警文案。
+	SaveModelSettings func(s ModelSettings) ([]string, error)
 	// TestModel 模型测速执行体（model_test.go）。真正实现由 web 侧注入——它打的是
 	// 本进程自己的 /v1/chat/completions，所以测出来的是线上真实链路（鉴权、地区、
 	// 改名、轮询、聚合）的耗时，不是绕过网关直连上游的理想值。nil = 该接口 501。
@@ -103,6 +110,9 @@ func New(cfg Config) *Panel {
 	p.mux.HandleFunc("GET /panel/api/models", p.withAuth(p.models))
 	// 模型测速：一次 = 一次真实调用（见 model_test.go）。
 	p.mux.HandleFunc("POST /panel/api/models/test", p.withAuth(p.modelTest))
+	// 模型开关与别名映射：读当前值 / 保存（落盘 config.json 并立即生效）。
+	p.mux.HandleFunc("GET /panel/api/models/settings", p.withAuth(p.modelSettingsGet))
+	p.mux.HandleFunc("POST /panel/api/models/settings", p.withAuth(p.modelSettingsSave))
 	p.mux.HandleFunc("GET /panel/api/packages", p.withAuth(p.packages))
 	p.mux.HandleFunc("GET /panel/api/usage", p.withAuth(p.usage))
 	p.mux.HandleFunc("POST /panel/api/usage/save", p.withAuth(p.usageSave))
@@ -297,22 +307,27 @@ func (p *Panel) writeOverview(w http.ResponseWriter, extra map[string]any) {
 			rows[i].TokenExpiresAt = a.ExpiresAtValue()
 		}
 	}
-	for _, a := range p.cfg.Usage.Snapshot(usagePanelHours, p.nicks()).ByAccount {
-		for i := range rows {
-			if rows[i].UID != a.Key {
-				continue
-			}
-			agg := a.Agg
-			rows[i].Usage = &agg
-			// 成功数 = 全历史请求 - 全历史失败：台账每次尝试都记一次，成败都由那一个
-			// ok 标记决定，不另算一份计数器。
-			if a.Life != nil {
-				rows[i].SuccessCount = a.Life.Requests - a.Life.Errors
-				rows[i].ErrTotal = a.Life.Errors
-			}
-			rows[i].LastSuccess = a.LastOK
-			break
+	// 用量回填用 uid→行号索引：账号数与用量聚合条数都是 O(n)，双层循环在号多的池子里
+	// 会退化成 O(n²)（每 5s 一次轮询都要重算）。
+	rowIdx := make(map[string]int, len(rows))
+	for i := range rows {
+		rowIdx[rows[i].UID] = i
+	}
+	// nicks 复用上面这份 List：再调一次 Pool.List() 是同一把锁下同一份数据的第二次复制。
+	for _, a := range p.cfg.Usage.Snapshot(usagePanelHours, nicksOf(list)).ByAccount {
+		i, ok := rowIdx[a.Key]
+		if !ok {
+			continue
 		}
+		agg := a.Agg
+		rows[i].Usage = &agg
+		// 成功数 = 全历史请求 - 全历史失败：台账每次尝试都记一次，成败都由那一个
+		// ok 标记决定，不另算一份计数器。
+		if a.Life != nil {
+			rows[i].SuccessCount = a.Life.Requests - a.Life.Errors
+			rows[i].ErrTotal = a.Life.Errors
+		}
+		rows[i].LastSuccess = a.LastOK
 	}
 	// agent 基址现状：上游换域名时这里是第一现场（自动发现 > 显式配置 > 内置常量）。
 	hostInfo := map[string]any{}
@@ -360,9 +375,13 @@ func (p *Panel) writeOverview(w http.ResponseWriter, extra map[string]any) {
 }
 
 // nicks 池内 uid→昵称，仅供展示（不含任何凭证）。
-func (p *Panel) nicks() map[string]string {
-	nicks := map[string]string{}
-	for _, st := range p.cfg.Pool.List() {
+func (p *Panel) nicks() map[string]string { return nicksOf(p.cfg.Pool.List()) }
+
+// nicksOf 与 nicks 同义，但吃一份已经取到的 List：调用方（writeOverview）已经拿过列表时
+// 不必再进 Pool 复制一遍。
+func nicksOf(list []pool.Status) map[string]string {
+	nicks := make(map[string]string, len(list))
+	for _, st := range list {
 		if st.Nickname != "" {
 			nicks[st.UID] = st.Nickname
 		}
@@ -374,12 +393,14 @@ func (p *Panel) logsHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"entries": p.logs.Snapshot()})
 }
 
+// models 模型页目录。用 ModelCatalog（全量、带 disabled 标记）而不是 /v1/models 的
+// 网关视图：关掉的模型必须还能显示出来，否则那个开关就再也打不开了。
 func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
-	if p.cfg.Models == nil {
-		writeErr(w, http.StatusNotImplemented, "models unavailable")
+	if data := p.modelCatalog(); data != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": p.cfg.Models()})
+	writeErr(w, http.StatusNotImplemented, "models unavailable")
 }
 
 // packages 返回全部账号的积分包构成，供「积分构成」视图对比。
@@ -845,7 +866,7 @@ func (p *Panel) refreshBalance(uid string) error {
 		return err
 	}
 	p.cfg.Pool.SetBalance(uid, pool.Balance{
-		Unit: u.Unit, Remain: u.Remain, Total: u.Total,
+		Unit: u.Unit, Remain: u.Remain, Total: u.Total, Used: u.Used,
 		UsedUSD: u.UsedUSD, LimitUSD: u.LimitUSD,
 		ExpireCredits: u.ExpireCredits,
 	}, u.Expire)

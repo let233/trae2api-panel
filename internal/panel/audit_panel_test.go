@@ -336,7 +336,14 @@ function fnLabel(fn) { return FN_LABEL[fn] || fn || '—'; }
 		extractJSFunc(t, string(raw), "tag") + "\n" +
 		extractJSFunc(t, string(raw), "switchLabel") + "\n" +
 		extractJSFunc(t, string(raw), "thinkCell") + "\n" +
+		extractJSFunc(t, string(raw), "mdCaps") + "\n" +
+		extractJSFunc(t, string(raw), "mdKey") + "\n" +
+		extractJSFunc(t, string(raw), "mdSwitchHtml") + "\n" +
+		extractJSFunc(t, string(raw), "mdAliasRows") + "\n" +
+		extractJSFunc(t, string(raw), "mdAliasNamesFor") + "\n" +
+		extractJSFunc(t, string(raw), "mdMapInputHtml") + "\n" +
 		extractJSFunc(t, string(raw), "mdRowHtml") + `
+const mdSet = { ready: true, disabled: [], aliases: {} };
 const evil = {
   id: 'cn:<img src=x onerror=alert(1)>',
   name: '" onmouseover="alert(2)" x="',

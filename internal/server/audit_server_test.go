@@ -371,7 +371,9 @@ func TestAuditReadArchiveAbortsEverythingOnOneBadFile(t *testing.T) {
 	if len(events) != 1 || events[0].RequestID != "req-audit-1" {
 		t.Fatalf("好分片的事件应该照读: %+v", events)
 	}
-	if le := r.Snapshot().Archive.LastError; !strings.Contains(le, "no such file") {
+	// Windows 的措辞是 "The system cannot find the file specified."，Linux 是
+	// "no such file or directory"：只认关键词，别把平台文案写进断言。
+	if le := r.Snapshot().Archive.LastError; !strings.Contains(le, "no such file") && !strings.Contains(le, "cannot find the file") {
 		t.Fatalf("跳过原因应留在 last_error 里，实得 %q", le)
 	}
 }

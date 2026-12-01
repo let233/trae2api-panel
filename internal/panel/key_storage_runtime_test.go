@@ -22,7 +22,8 @@ func TestKeyStorageHelpersRuntime(t *testing.T) {
 	src := string(raw)
 	// extractJSFunc 从 "function api(" 起切，`async ` 前缀会丢——await 在非 async 函数里是
 	// 语法错误，所以这里补回去（别改共享助手，其他用例靠它的切片行为）。
-	apiSrc := "async " + extractJSFunc(t, src, "api")
+	// extractJSFunc 自己会把 async 关键字带出来（见其注释），这里再加就成 async async。
+	apiSrc := extractJSFunc(t, src, "api")
 	driver := `
 const assert = require('assert');
 const LS_KEY = 'tw2a_key';

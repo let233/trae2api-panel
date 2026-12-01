@@ -36,6 +36,15 @@ type Config struct {
 	// DefaultModel trae 扩展：wb 无此键（它按 /v1/models 列表路由）。请求缺 model 时用它。
 	DefaultModel string `json:"default_model"` // "glm-5.2"
 
+	// Models 网关入口的模型开关与映射（面板「模型列表」页改，热生效）。
+	//   disabled 关掉的模型，记**裸名**（不带 cn:/intl: 前缀、不带 -max 后缀、大小写不敏感）：
+	//            关掉后 /v1/models 不再列出，调用它直接 400，也不烧上游。
+	//   aliases  客户端模型名 → 真实模型，优先于内置别名表（claude-* / gpt-4o 那张）。
+	Models struct {
+		Disabled []string          `json:"disabled"`
+		Aliases  map[string]string `json:"aliases"`
+	} `json:"models"`
+
 	Cooldown struct {
 		// PlanCredit trae 扩展：1005 权益不足的硬冷却时长（wb 固定成"到次日 04:00"，没有键）。
 		PlanCredit string `json:"plan_credit"` // "12h"
@@ -460,6 +469,28 @@ func (c *Config) normalize() error {
 	if c.DefaultModel == "" {
 		c.DefaultModel = "glm-5.2"
 	}
+	// models 开关/映射：清掉空项与自映射。空串会变成面板上一个没有名字的开关，
+	// 自映射（a → a）则只会让「映射优先」那条分支白白抢在真名解析前面。
+	if len(c.Models.Disabled) > 0 {
+		out := c.Models.Disabled[:0]
+		for _, d := range c.Models.Disabled {
+			if d = strings.TrimSpace(d); d != "" {
+				out = append(out, d)
+			}
+		}
+		c.Models.Disabled = out
+	}
+	for k, v := range c.Models.Aliases {
+		k2, v2 := strings.TrimSpace(k), strings.TrimSpace(v)
+		if k2 == "" || v2 == "" || strings.EqualFold(k2, v2) {
+			delete(c.Models.Aliases, k)
+			continue
+		}
+		if k2 != k {
+			delete(c.Models.Aliases, k)
+			c.Models.Aliases[k2] = v2
+		}
+	}
 	if c.Logging.RequestArchiveRetentionDays <= 0 {
 		c.Logging.RequestArchiveRetentionDays = 7
 	}
@@ -565,6 +596,15 @@ func (c *Config) Clone() *Config {
 	cp := *c
 	cp.Schedule.CheckinHours = append([]int(nil), c.Schedule.CheckinHours...)
 	cp.Schedule.KeepaliveHours = append([]int(nil), c.Schedule.KeepaliveHours...)
+	// models 段必须深拷：它是唯一一张会被面板增量改写的表，浅拷会让「保存前」的
+	// 快照与「保存后」的配置共用同一个切片/映射，回滚与回显都会看到以后的值。
+	cp.Models.Disabled = append([]string(nil), c.Models.Disabled...)
+	if c.Models.Aliases != nil {
+		cp.Models.Aliases = make(map[string]string, len(c.Models.Aliases))
+		for k, v := range c.Models.Aliases {
+			cp.Models.Aliases[k] = v
+		}
+	}
 	return &cp
 }
 

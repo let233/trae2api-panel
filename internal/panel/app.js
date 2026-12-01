@@ -104,6 +104,33 @@ function tag(cls, text, title) {
   return '<span class="tag ' + cls + '"' + (title ? ' title="' + esc(title) + '"' : '') + '>' + esc(text) + '</span>';
 }
 
+/* ── 渲染节流：内容没变就不碰 DOM ────────────────────────────────────
+   5s 轮询每一轮都会把整张表重新拼一遍字符串再 innerHTML：绝大多数轮次数据根本
+   没变，但浏览器仍要丢掉旧节点、重新解析 HTML、重新布局——账号表/请求记录表
+   （最多 1000 行 × 11 列）/日志框的重建就是这样把主线程啃出卡顿的，副作用还包括
+   滚动位置跳动、鼠标悬停的 title 消失、文本选中被清空。
+   setHTML 记住上一次写进这个容器的字符串，相同就整段跳过（只做一次字符串比较）。
+   容器自身的属性不会被 innerHTML 覆盖，用它存记忆值不会因为子节点重建而丢。   */
+function setHTML(el, html) {
+  if (!el) return false;
+  if (el.__html === html) return false;
+  el.__html = html;
+  el.innerHTML = html;
+  return true;
+}
+// setText 同理：文本相同就跳过，省掉一次文本节点替换与随之而来的重排。
+function setText(el, text) {
+  if (!el) return;
+  const s = String(text);
+  if (el.__text === s) return;
+  el.__text = s;
+  el.textContent = s;
+}
+/* busy 各视图的「在途请求」计数：5s 轮询赶上一次慢响应（上游慢、归档读盘、代理抖动）
+   时会一层层叠起来，后面的响应回来又重绘一遍旧数据——越点越卡就是这么放大的。
+   轮询触发的加载（quiet=true）在上一轮未完成时直接跳过，手动刷新不受限。 */
+const busy = { overview: 0, usage: 0, logs: 0 };
+
 // copyText 复制到剪贴板。必须留 execCommand 兜底：navigator.clipboard 只在安全上下文
 // （https / localhost）可用，而面板经常是从局域网 IP 用 http 打开的——那时 clipboard
 // 是 undefined，直接调用会静默失败，用户以为点了没反应。
@@ -287,18 +314,18 @@ function renderAccounts(list) {
   const pg = accPageRows();
   const tb = $('accBody');
   if (!accAll.length) {
-    tb.innerHTML = '<tr><td colspan="13"><div class="empty"><div class="big">账号池是空的</div>点右上角「+」粘贴 Token 加号，或在同一个弹窗里切到「导入凭证」批量导入</div></td></tr>';
+    setHTML(tb, '<tr><td colspan="13"><div class="empty"><div class="big">账号池是空的</div>点右上角「+」粘贴 Token 加号，或在同一个弹窗里切到「导入凭证」批量导入</div></td></tr>');
     renderPager();
     renderSelBar();
     return;
   }
   if (!pg.page.length) {
-    tb.innerHTML = '<tr><td colspan="13"><div class="empty"><div class="big">没有匹配的账号</div>换个关键词试试</div></td></tr>';
+    setHTML(tb, '<tr><td colspan="13"><div class="empty"><div class="big">没有匹配的账号</div>换个关键词试试</div></td></tr>');
     renderPager();
     renderSelBar();
     return;
   }
-  tb.innerHTML = pg.page.map(a => {
+  setHTML(tb, pg.page.map(a => {
     const cls = a.disabled ? 'off' : (a.cooling ? 'cool' : '');
     const st = [];
     if (a.disabled) st.push(tag('bad', '已禁用'));
@@ -353,7 +380,7 @@ function renderAccounts(list) {
       usageCell(a.usage) +
       '<td class="num" style="color:var(--ink-3)">' + ago(a.last_success) + '</td>' +
       '<td class="c-acts"><div class="acts">' + acts.join('') + '</div></td></tr>';
-  }).join('');
+  }).join(''));
   renderPager();
   renderSelBar();
 }
@@ -392,18 +419,18 @@ function renderExpiry(list) {
     '<td class="num" title="该日到期 ' + fmtNum(r.due) + ' 分；账号总余额 ' + fmtNum(r.remain) + ' 分">' + fmtNum(r.due) + '</td>' +
     '<td class="num">' + fmtNum(Math.ceil(r.due / Math.max(1, r.days))) + '</td></tr>';
   const rest = rows.slice(EXP_HEAD);
-  tb.innerHTML = !rows.length
+  setHTML(tb, !rows.length
     ? '<tr><td colspan="5"><div class="empty">暂无到期信息（上游没给 expire，或余额已为 0）</div></td></tr>'
     : rows.slice(0, EXP_HEAD).map(r => rowHtml(r, false)).join('') +
       (rest.length
         ? '<tr class="pk-group-summary"><td colspan="5"><button type="button" class="pk-group-toggle"' +
           ' data-exp-rest="' + rest.length + '" aria-expanded="' + (expOpen ? 'true' : 'false') + '"></button></td></tr>' +
           rest.map(r => rowHtml(r, !expOpen)).join('')
-        : '');
+        : ''));
   applyExpToggle();
   if ($('expNote')) {
     const total = rows.reduce((s, r) => s + r.due, 0);
-    $('expNote').textContent = rows.length ? rows.length + ' 个账号 · 该日到期合计 ' + fmtNum(total) : '—';
+    setText($('expNote'), rows.length ? rows.length + ' 个账号 · 该日到期合计 ' + fmtNum(total) : '—');
   }
 }
 
@@ -421,6 +448,8 @@ function applyExpToggle() {
 }
 
 async function loadOverview(quiet) {
+  if (quiet && busy.overview) return; // 上一轮没回来就跳过这一轮（手动刷新不受限）
+  busy.overview++;
   try {
     const d = await api('overview');
     const list = d.accounts || [];
@@ -471,7 +500,7 @@ async function loadOverview(quiet) {
       Math.floor(up % 86400 / 3600) + ' 时 ' + Math.floor(up % 3600 / 60) + ' 分';
     renderExpiry(list);
     renderAccounts(list);
-  } catch (e) { if (!quiet) toast(e.message, 'err'); }
+  } catch (e) { if (!quiet) toast(e.message, 'err'); } finally { busy.overview--; }
 }
 
 /* ── 模型 ─────────────────────────────────────────────────────────── */
@@ -527,6 +556,16 @@ const MD_COLS = [
   { key: 'solo_work_lite', title: 'Work' },
   { key: 'solo_coder', title: 'Coder' },
 ];
+/* 模型开关与别名映射：这两项是**网关入口**的判据（关掉的模型 /v1/models 不列、调用直接
+   400；映射让客户端拿任意名字也能打到指定模型），所以本地存的是一份待提交的真值——
+   mdSet.disabled（裸名，小写）与 mdSet.aliases（客户端名 → 真实模型）。
+   ready=false 表示后端没提供这套接口（老版本/未接线），此时不显示开关与表单。 */
+let mdSet = { ready: false, disabled: [], aliases: {} };
+// mdKey 模型条目 → 开关/别名用的公开名：去掉域前缀（cn:/intl:）、**保留 -max 后缀**，转小写。
+// 与 Go 侧 modelKey 同口径：cn:glm-5.2 与 cn:glm-5.2-max 是两条独立条目，各有各的开关。
+function mdKey(id) {
+  return String(id || '').trim().replace(/^(cn|intl):/, '').toLowerCase();
+}
 // mdSearchText 参与关键字搜索的字段（ID / 展示名 / 能力）。
 function mdSearchText(m) {
   return [m.id, m.name, m.capability, mdCaps(m).map(c => c[1]).join(' ')].filter(Boolean).join(' ').toLowerCase();
@@ -589,15 +628,34 @@ function mdRowHtml(m) {
     ? ' title="声明口径 max ' + fmtNum(m.context_length_max) + '（这里显示的是 __dev 实际请求口径）"' : '';
   // data-copy 而不是把 id 塞进 onclick：事件用委托接（见 wiring），卡片重渲染一百次
   // 也不用重新绑定；顺带躲开拼接字符串时对 id 里引号的转义问题。
-  return '<div class="md-item" data-copy="' + esc(m.id) + '"' + tip + '>' +
+  // 开关放在卡片头上（钩子 + 状态一处），关掉的卡片整块压暗：一列四十张卡片，
+  // 光靠一个「已关闭」小字不够，扫一眼要能看出哪些不提供。
+  return '<div class="md-item' + (m.disabled ? ' off' : '') + '" data-copy="' + esc(m.id) + '"' + tip + '>' +
     '<div class="md-item-head"><span class="md-item-id">' + esc(m.id) + '</span>' +
-      '<span class="md-copy">点击复制</span>' + rate + '</div>' +
+      '<span class="md-copy">点击复制</span>' + rate + mdSwitchHtml(m) + '</div>' +
     (m.name ? '<div class="md-item-name">' + esc(m.name) + '</div>' : '') +
     '<div class="md-item-meta">' + thinkCell(m) +
       '<span class="md-sep">·</span><span' + ctxTip + '>上下文 ' + ctx + '</span>' +
       '<span class="md-sep">·</span><span>输出 ' + outp + '</span>' +
       (capHtml ? '<span class="md-sep">·</span>' + capHtml : '') + '</div>' +
+    mdMapInputHtml(m) +
   '</div>';
+}
+// mdMapInputHtml 卡片里的别名输入框（纯渲染）。
+// 映射直接挂在「要映射到的那个模型」上：用户的心智是「让 gpt-4o 用这个模型」，
+// 不是「去维护一张 k→v 表」。所以一行映射表换成了每个模型卡片自己的输入框，
+// 填完回车/失焦即保存，不用再去别处找表单。
+// 每条模型（含 -max 档）各挂各的：gpt-4o → glm-5.2 与 gpt-4o → glm-5.2-max 是两个目标，
+// 归到裸名会把大窗口档的映射写到普通档上去。
+function mdMapInputHtml(m) {
+  if (!m) return '';
+  const key = mdKey(m.id);
+  if (!key) return '';
+  const names = mdAliasNamesFor(key);
+  return '<div class="md-item-map"><span class="md-map-lbl">别名</span>' +
+    '<input class="md-map-in' + (names.length ? ' has' : '') + '" data-md-map="' + esc(key) +
+    '" value="' + esc(names.join(', ')) + '" placeholder="客户端可用的名字，逗号分隔" ' +
+    'autocomplete="off" spellcheck="false"></div>';
 }
 // mdGroupByFunction 按通道把模型分到各列。**不做跨通道去重**：同一模型两条线都可用时
 // 两列各出现一次，这正是「这条线现在有哪些模型」要回答的事；去重会让 Coder 线上那份消失。
@@ -624,26 +682,214 @@ function mdColumnHtml(col) {
       '<span class="md-col-count">' + col.items.length + '</span></header>' +
     '<div class="md-col-body">' + body + '</div></section>';
 }
+// mdSwitchHtml 开关本体（纯渲染，便于独立测试）。
+// 做成带滑块的真开关而不是一枚「可用/已关闭」小胶囊：胶囊只读出状态，看不出能点；
+// 这个开关的默认状态是「开」，形状本身就在说「这里可以关掉」。
+// 每条模型一个真开关，-max 档也是：网关按公开名（保留 -max）判定，大窗口档与普通档
+// 是两个独立条目，关掉一个不影响另一个。
+function mdSwitchHtml(m) {
+  const key = mdKey(m && m.id);
+  if (!key) return '';
+  const off = !!m.disabled;
+  const tier = /-max$/.test(key) ? '（大窗口档，与普通档各自独立）' : '';
+  return '<button type="button" class="md-tgl ' + (off ? 'off' : 'on') + '" role="switch" ' +
+    'aria-checked="' + (off ? 'false' : 'true') + '" data-md-toggle="' + esc(key) + '" title="' +
+    (off ? '已关闭：/v1/models 不再列出，调用直接报错。点一下恢复'
+      : '可用：点一下关闭（API 调用被拒，/v1/models 也不再列出）') + tier + '">' +
+    '<span class="md-tgl-knob"></span><span class="md-tgl-txt">' +
+    (off ? '已关闭' : '可用') + '</span></button>';
+}
+// mdApplyDisabled 把公开名列表摊到 mdAll 上（渲染读的是 m.disabled），并记下待提交的列表。
+function mdApplyDisabled(list) {
+  mdSet.disabled = (list || []).slice();
+  for (const m of mdAll) m.disabled = mdSet.disabled.indexOf(mdKey(m.id)) >= 0;
+}
+// mdSetLoad 收服务端回的真值。改完保存再读回来显示的才是**真正生效**的那份：
+// 服务端会归一化（键小写、丢空项、丢自映射），前端拿返回值刷一遍就不会两边对不上。
+function mdSetLoad(s) {
+  mdSet.ready = true;
+  mdSet.aliases = Object.assign({}, (s && s.aliases) || {});
+  mdApplyDisabled((s && s.disabled) || []);
+}
+// toggleModel 点开关：先改本地状态（界面立刻响应），再整份提交；失败整体回滚并说明没生效。
+// 只改那几张卡片的节点（mdPatchModel），**不要** renderModels：整列重建会把每列的
+// 滚动位置清零，用户在列表中部点一下开关就被弹回列表顶部。
+async function toggleModel(key, off) {
+  if (!key) return;
+  const before = mdSet.disabled.slice();
+  const next = before.filter(n => n !== key);
+  if (off) next.push(key);
+  mdApplyDisabled(next);
+  mdPatchModel(key);
+  try {
+    const d = await api('models/settings', {
+      method: 'POST',
+      body: JSON.stringify({ disabled: next, aliases: mdSet.aliases }),
+    });
+    mdSetLoad(d.settings);
+    mdPatchModel(key);
+    toast(off ? '已关闭 ' + key : '已开启 ' + key, 'ok');
+  } catch (e) {
+    mdApplyDisabled(before); // 没落盘就不能让界面显示成已生效
+    mdPatchModel(key);
+    toast(e.message, 'err');
+  }
+}
+// mdAliasRows 别名表 → [{from,to}]（按客户端名排序，位置稳定）。渲染与统计共用一份口径。
+function mdAliasRows(aliases) {
+  const a = aliases || {};
+  return Object.keys(a).sort().map(k => ({ from: k, to: String(a[k] == null ? '' : a[k]) }));
+}
+// mdAliasNamesFor 指向某个模型的客户端名（就是卡片输入框里显示的初值）。
+// 比较用小写：服务端存键时统一小写、值保持原样，所以这里对值也比小写。
+function mdAliasNamesFor(key) {
+  const b = String(key || '').toLowerCase();
+  return mdAliasRows(mdSet.aliases)
+    .filter(r => String(r.to).trim().toLowerCase() === b)
+    .map(r => r.from);
+}
+// mdAliasFromText 卡片输入框文本 → 新的整张别名表：先摘掉指向本模型的旧键，再把这次
+// 填的名字挂上去。逗号/顿号/分号/空格/换行都算分隔符（从别处粘一串过来最常见）。
+// 自映射（gpt-4o 指回 gpt-4o 自己）在这里就丢掉——服务端也会丢，先丢是为了保存后
+// 回读时界面不会「凭空少一条」让人以为没存上。
+function mdAliasFromText(aliases, key, txt) {
+  const b = String(key || '').toLowerCase();
+  const out = {};
+  for (const r of mdAliasRows(aliases)) {
+    if (String(r.to).trim().toLowerCase() === b) continue;
+    out[r.from] = r.to;
+  }
+  for (const part of String(txt || '').split(/[\s,;，；、]+/)) {
+    const k = part.trim().toLowerCase();
+    if (!k || k === b) continue;
+    out[k] = key;
+  }
+  return out;
+}
+// setModelAliases 保存卡片上的映射。整份提交：服务端是整份替换，只传改动的键会把开关和
+// 其他模型的映射一起清掉。成功后一律用回读值重画——服务端会小写键、丢空项，
+// 界面必须跟真正生效的那份一致。
+async function setModelAliases(key, txt) {
+  if (!key) return;
+  const before = mdSet.aliases;
+  try {
+    const d = await api('models/settings', {
+      method: 'POST',
+      body: JSON.stringify({ disabled: mdSet.disabled, aliases: mdAliasFromText(before, key, txt) }),
+    });
+    mdSetLoad(d.settings);
+    // 就地回写这一张卡的输入框：整列重建会把滚动位置和焦点一起丢掉。
+    mdPatchModel(key, mdAliasNamesFor(key));
+    const names = mdAliasNamesFor(key);
+    toast(names.length ? key + ' 的别名：' + names.join(', ') : key + ' 的别名已清空', 'ok');
+  } catch (e) {
+    mdSet.aliases = before; // 没落盘就不能让界面显示成已保存
+    mdPatchModel(key, mdAliasNamesFor(key));
+    toast(e.message, 'err');
+  }
+}
+/* 下面几个是「就地改卡片」的零件：点一次开关就把整列重建，会把用户弹回列表顶部
+   （每列 .md-col-body 都是独立滚动容器，innerHTML 一换 scrollTop 就归零），
+   输入焦点和正在编辑的输入框也会跟着丢。所以开关和别名保存只改需要变的节点。 */
+function mdSetToggleDom(btn, off) {
+  btn.classList.toggle('on', !off);
+  btn.classList.toggle('off', off);
+  btn.setAttribute('aria-checked', off ? 'false' : 'true');
+  btn.title = off
+    ? '已关闭：/v1/models 不再列出，调用直接报错。点一下恢复'
+    : '可用：点一下关闭（API 调用被拒，/v1/models 也不再列出）';
+  const txt = btn.querySelector('.md-tgl-txt');
+  if (txt) txt.textContent = off ? '已关闭' : '可用';
+}
+// mdPatchModel 把一个公开名的影响面就地画到 DOM 上。key 带着 -max，所以只命中那一条：
+// 关掉大窗口档不会把普通档的卡片一起压暗（它们是两个独立开关）。
+// 注意同一个模型可能在两条通道各有一张卡（不做跨通道去重），所以还是遍历匹配。
+// aliasNames 传数组时顺带重写那张卡的别名输入框：保存后用服务端回读值覆盖用户输入，
+// 键小写、丢自映射这些归一化当场可见。
+function mdPatchModel(key, aliasNames) {
+  const box = $('mdCols');
+  const b = String(key || '').toLowerCase();
+  if (!box || !b) return;
+  for (const card of box.querySelectorAll('.md-item')) {
+    const id = card.getAttribute('data-copy') || '';
+    if (String(mdKey(id)).toLowerCase() !== b) continue;
+    const m = mdAll.find(x => x.id === id);
+    if (!m) continue;
+    card.classList.toggle('off', !!m.disabled);
+    const btn = card.querySelector('.md-tgl[data-md-toggle]');
+    if (btn) mdSetToggleDom(btn, !!m.disabled);
+    if (aliasNames) {
+      const inp = card.querySelector('.md-map-in[data-md-map]');
+      if (inp) {
+        inp.value = aliasNames.join(', ');
+        inp.defaultValue = inp.value;
+        inp.classList.toggle('has', aliasNames.length > 0);
+      }
+    }
+  }
+  mdCountRefresh();
+}
+// mdColScrollSnap/mdColScrollApply 整列重建（换筛选、重新拉上游）前后保住滚动位置：
+// 列用通道键标识，未归类列没有键就用序号兜底。
+function mdColScrollSnap(box) {
+  const snap = {};
+  if (!box || !box.querySelectorAll) return snap;
+  let i = 0;
+  for (const col of box.querySelectorAll('.md-col')) {
+    const hint = col.querySelector('.md-col-hint');
+    const body = col.querySelector('.md-col-body');
+    if (body && body.scrollTop) snap[hint ? hint.textContent : '#' + i] = body.scrollTop;
+    i++;
+  }
+  return snap;
+}
+function mdColScrollApply(box, snap) {
+  if (!box || !box.querySelectorAll || !snap) return;
+  let i = 0;
+  for (const col of box.querySelectorAll('.md-col')) {
+    const hint = col.querySelector('.md-col-hint');
+    const body = col.querySelector('.md-col-body');
+    const y = snap[hint ? hint.textContent : '#' + i];
+    if (body && y) body.scrollTop = y;
+    i++;
+  }
+}
 function renderModels() {
   const box = $('mdCols');
   const list = mdSortList(mdAll.filter(m => mdMatch(m)));
+  const snap = mdColScrollSnap(box);
   if (!list.length) {
     box.innerHTML = '<div class="empty">' +
       (mdAll.length ? '没有符合当前筛选条件的模型' : '上游未返回模型') + '</div>';
   } else {
     box.innerHTML = mdGroupByFunction(list).map(col => mdColumnHtml(col)).join('');
   }
-  const filtered = list.length !== mdAll.length;
+  mdColScrollApply(box, snap);
+  mdCountRefresh(list);
+}
+// mdCountRefresh 顶部计数行（模型数/通道分布/限免/已关闭/别名）。
+// 独立成函数是因为就地改卡片时不能整列重建，但计数必须跟着变。
+function mdCountRefresh(list) {
+  const lst = list || mdSortList(mdAll.filter(m => mdMatch(m)));
+  const filtered = lst.length !== mdAll.length;
   // 通道计数按**全量**算，不跟着筛选走：它是「这条线有多少模型」的目录信息。
   const split = mdGroupByFunction(mdAll).filter(c => c.key)
     .map(c => c.title + ' ' + c.items.length).join(' · ');
   // 限免是瞬时状态（促销一结束倍率就回原值），计数行也点一下，不用逐卡找胶囊。
   const freeCount = mdAll.filter(m => m.free).length;
+  // 已关闭计数按公开名去重：同一个模型可能在两条通道各有一张卡（同一个开关），
+  // 但 -max 档是另一条、另一个开关，要单独算一个。
+  const offSet = {};
+  for (const m of mdAll) if (m.disabled) offSet[mdKey(m.id)] = 1;
+  const offCount = Object.keys(offSet).length;
+  const aliasCount = mdAliasRows(mdSet.aliases).length;
   $('mdCount').textContent = !mdAll.length ? ''
-    : (filtered ? '命中 ' + list.length + ' / ' + mdAll.length + ' 个模型'
+    : (filtered ? '命中 ' + lst.length + ' / ' + mdAll.length + ' 个模型'
       : mdAll.length + ' 个模型')
       + (split ? ' · ' + split : '')
-      + (freeCount ? ' · ' + freeCount + ' 个限免' : '');
+      + (freeCount ? ' · ' + freeCount + ' 个限免' : '')
+      + (offCount ? ' · ' + offCount + ' 个已关闭' : '')
+      + (aliasCount ? ' · ' + aliasCount + ' 个别名' : '');
   $('mdCount').className = filtered ? 'note src-off' : 'note';
 }
 function resetModelFilter() {
@@ -655,8 +901,12 @@ async function loadModels() {
   const box = $('mdCols');
   box.innerHTML = '<div class="empty">正在向上游查询…</div>';
   try {
-    const d = await api('models');
+    // 开关/映射与目录并行拉：两者互不依赖，串起来等于白等一个来回。
+    // settings 单独 catch：老后端没有这个接口时模型列表照常显示，只是不给开关。
+    const [d, st] = await Promise.all([api('models'), api('models/settings').catch(() => null)]);
     mdAll = d.data || [];
+    if (st) mdSetLoad(st);
+    else { mdSet.ready = false; mdSet.disabled = []; mdSet.aliases = {}; }
     if (!mdAll.length) {
       $('mdCount').textContent = '';
       $('mdNote').textContent = '上游未返回模型';
@@ -1008,28 +1258,42 @@ function usStat(v, k, cls) {
 function renderRequestMetrics(m, entries) {
   m = m || {};
   const a = m.archive || {};
-  $('reqStats').innerHTML =
+  setHTML($('reqStats'),
     usStat(fmtTok(m.completed), '已完成') +
     usStat(m.success_rate == null ? '—' : Number(m.success_rate).toFixed(1) + '%', '完成成功率') +
     usStat(m.http_success_rate == null ? '—' : Number(m.http_success_rate).toFixed(1) + '%', 'HTTP 成功率') +
     usStat(fmtMs(m.avg_duration_ms), '平均耗时') +
     usStat(String(m.in_flight || 0), '进行中') +
-    usStat(fmtTok(a.files), '归档文件');
-  $('reqNote').textContent = a.enabled
+    usStat(fmtTok(a.files), '归档文件'));
+  setText($('reqNote'), a.enabled
     ? 'JSONL 归档 ' + fmtBytes(a.bytes) + (a.dropped_writes ? ' · 丢弃 ' + a.dropped_writes + ' 条' : '') +
       (a.last_error ? ' · 错误：' + a.last_error : '')
-    : '仅内存指标，JSONL 归档已关闭';
+    : '仅内存指标，JSONL 归档已关闭');
 
   reqEntries = entries || [];
   renderRequestTable();
 }
 
+// reqSearchText 缓存每条的「可搜索文本」：输入框每敲一下都要对上千条重跑一遍
+// join+toLowerCase，条目对象在同一批数据里是不变的，按对象身份记一次即可。
+// 缓存挂在函数自身上而不是外层常量：这个函数会被单测整段抠出去在 node 里跑，
+// 依赖闭包外的 const 就抠不动（一次 ReferenceError 就是一条前端断言消失）。
+function reqSearchText(e) {
+  const memo = reqSearchText.memo || (reqSearchText.memo = new WeakMap());
+  if (e && typeof e === 'object') {
+    const hit = memo.get(e);
+    if (hit !== undefined) return hit;
+  }
+  const text = [e && e.client_ip, e && e.user_agent, e && e.model, e && e.account, e && e.request_id]
+    .filter(Boolean).join(' ').toLowerCase();
+  if (e && typeof e === 'object') memo.set(e, text);
+  return text;
+}
 function reqMatch(e, f) {
   f = f || reqFilter;
   if (f.outcome && String(e && e.outcome || '') !== f.outcome) return false;
   if (f.q) {
-    const text = [e && e.client_ip, e && e.user_agent, e && e.model, e && e.account, e && e.request_id]
-      .filter(Boolean).join(' ').toLowerCase();
+    const text = reqSearchText(e);
     for (const kw of f.q.toLowerCase().split(/\s+/).filter(Boolean)) {
       if (!text.includes(kw)) return false;
     }
@@ -1061,22 +1325,41 @@ function reqToolsCell(e) {
   return calls ? body : '<span class="tag warn">' + body + '</span>';
 }
 
-function reqCreditCell(e) {
-  if (!e || !e.credit_known) return '<span class="muted">—</span>';
-  const v = Number(e.credit);
-  return Number.isFinite(v) ? trimFixed(v.toFixed(2)) : '<span class="muted">—</span>';
+/* 「缓存」列：前缀缓存的命中率（命中 token / prompt token）。两个数都缺时显示 —，
+   「没有样本」与「命中 0」在面板上必须分得开。命中量 = 上游实测 + 本地估算
+   （cache_local_tokens，见 server/local_cache.go），title 里标明是哪一份。 */
+function reqCacheCell(e) {
+  const hit = Number((e && e.cache_hit_tokens) || 0);
+  const miss = Number((e && e.cache_miss_tokens) || 0);
+  const lo = Number((e && e.cache_local_tokens) || 0);
+  if (!hit && !miss) return '<span class="muted">—</span>';
+  const src = lo > 0 ? '（本地估算：同会话已发前缀复用）' : '（上游实测）';
+  return '<span title="命中 ' + fmtNum(hit) + ' tok / 未命中 ' + fmtNum(miss) + ' tok' + src + '">' +
+    esc(cacheRateText(hit, miss)) + '</span>';
 }
 
-function renderRequestTable() {
-  const list = reqEntries.filter(e => reqMatch(e));
-  const tb = $('reqBody');
-  if (!tb) return;
-  tb.innerHTML = list.map(e => {
-    const when = e && e.time ? new Date(e.time).toLocaleTimeString('zh-CN', { hour12: false }) : '—';
-    const ip = e && e.client_ip ? e.client_ip : '';
-    const ua = e && e.user_agent ? e.user_agent : '';
-    const rid = e && e.request_id ? e.request_id : '';
-    return '<tr title="' + esc(requestLogText(e)) + '">' +
+/* 请求记录整表重建的代价：每行 11 个单元格 + 一个整行 title，最多 1000 行。
+   轮询（5s）与筛选输入（150ms 防抖）都会重跑一遍，值钱的是「别重复拼同样的字符串」：
+   - reqRowCache 按「这行用到的字段」做签名，命中就直接复用上次拼好的 HTML；
+   - 对象身份不再是跨轮询稳定的（每轮 JSON.parse 出新对象），所以缓存键必须是字段签名，
+     不能用 WeakMap。
+   签名里字段变了（新一条记录、状态/耗时变化）自然 miss，视图内容与旧实现逐字符一致。 */
+const reqRowCache = new Map();
+const REQ_ROW_CACHE_MAX = 4000;
+function reqRowSig(e) {
+  if (!e) return '';
+  return [e.time, e.status, e.outcome, e.model, e.account, e.client_ip, e.user_agent,
+    e.duration_ms, e.total_tokens, e.prompt_tokens, e.completion_tokens,
+    e.tools_declared, e.tool_calls, e.cache_hit_tokens, e.cache_miss_tokens,
+    e.cache_local_tokens, e.request_id].join('\u0001');
+}
+// reqRowHtml 单行 HTML（原 renderRequestTable 的内联实现，抽出来只为能被缓存复用）。
+function reqRowHtml(e) {
+  const when = e && e.time ? new Date(e.time).toLocaleTimeString('zh-CN', { hour12: false }) : '—';
+  const ip = e && e.client_ip ? e.client_ip : '';
+  const ua = e && e.user_agent ? e.user_agent : '';
+  const rid = e && e.request_id ? e.request_id : '';
+  return '<tr title="' + esc(requestLogText(e)) + '">' +
       '<td class="num">' + esc(when) + '</td>' +
       '<td>' + reqOutcomeTag(e) + '</td>' +
       '<td>' + esc(e && e.model || '—') + '</td>' +
@@ -1086,19 +1369,47 @@ function renderRequestTable() {
       '<td class="num">' + fmtMs(e && e.duration_ms) + '</td>' +
       '<td class="num">' + reqTokenCell(e) + '</td>' +
       '<td>' + reqToolsCell(e) + '</td>' +
-      '<td class="num">' + reqCreditCell(e) + '</td>' +
+      '<td class="num">' + reqCacheCell(e) + '</td>' +
       '<td>' + (rid ? '<span class="clip rid" title="' + esc(rid) + '">' + esc(rid) + '</span>' : '<span class="muted">—</span>') + '</td>' +
       '</tr>';
+}
+
+// reqTableSigs 上一次真正渲染过的行签名数组。轮询每 5s 回来一次，而请求记录大部分轮次
+// 一字未变：先比签名数组，完全一致就整条跳过（连 1000 行的字符串都不拼）。
+// 初值必须是 null 而不是 []：否则首轮「没有记录」的空表会和 [] 相等，占位文案永远不渲染。
+let reqTableSigs = null;
+function renderRequestTable() {
+  const list = reqEntries.filter(e => reqMatch(e));
+  const tb = $('reqBody');
+  if (!tb) return;
+  const sigs = new Array(list.length);
+  let same = reqTableSigs !== null && sigs.length === reqTableSigs.length;
+  for (let i = 0; i < list.length; i++) {
+    const sig = reqRowSig(list[i]);
+    sigs[i] = sig;
+    if (same && reqTableSigs[i] !== sig) same = false;
+  }
+  if (same) return;
+  reqTableSigs = sigs;
+  setHTML(tb, list.map(e => {
+    const sig = reqRowSig(e);
+    let html = reqRowCache.get(sig);
+    if (html === undefined) {
+      html = reqRowHtml(e);
+      if (reqRowCache.size >= REQ_ROW_CACHE_MAX) reqRowCache.clear();
+      reqRowCache.set(sig, html);
+    }
+    return html;
   }).join('') || '<tr><td colspan="11" class="empty">' +
-      (reqEntries.length ? '没有符合当前筛选条件的请求记录' : '暂无请求记录') + '</td></tr>';
+      (reqEntries.length ? '没有符合当前筛选条件的请求记录' : '暂无请求记录') + '</td></tr>');
 
   const filtered = list.length !== reqEntries.length;
   // 归档里的旧条目没有来源字段（该功能上线前写入）：这时提示开关/历史原因，
   // 而不是让人以为筛选坏了。
   const hasSource = reqEntries.some(e => e && (e.client_ip || e.user_agent));
-  $('reqCount').textContent = !reqEntries.length ? ''
+  setText($('reqCount'), !reqEntries.length ? ''
     : (filtered ? '命中 ' + list.length + ' / ' + reqEntries.length + ' 条' : reqEntries.length + ' 条') +
-      (hasSource ? '' : ' · 来源未记录');
+      (hasSource ? '' : ' · 来源未记录'));
   $('reqCount').className = (filtered || !hasSource) ? 'note src-off' : 'note';
 }
 
@@ -1107,11 +1418,7 @@ function requestLogText(e) {
   const outcomeLabel = { success: '成功', http_error: 'HTTP 错误', stream_error: '流错误', interrupted: '中断' };
   const token = Number(e && e.total_tokens || 0) ||
     (Number(e && e.prompt_tokens || 0) + Number(e && e.completion_tokens || 0));
-  let credit = 'credit —';
-  if (e && e.credit_known) {
-    const value = Number(e.credit);
-    if (Number.isFinite(value)) credit = String(Number(value.toFixed(2))) + ' credit';
-  }
+  const cacheRate = cacheRateText(e && e.cache_hit_tokens, e && e.cache_miss_tokens);
   return [
     when,
     String(e && e.status || '—') + ' ' + (outcomeLabel[e && e.outcome] || (e && e.outcome) || '—'),
@@ -1121,8 +1428,7 @@ function requestLogText(e) {
     e && e.user_agent || '—',
     fmtMs(e && e.duration_ms),
     fmtTok(token) + ' tok',
-    credit,
-    cacheRateText(e && e.cache_hit_tokens, e && e.cache_miss_tokens) === '—' ? '' : '命中 ' + cacheRateText(e && e.cache_hit_tokens, e && e.cache_miss_tokens),
+    cacheRate === '—' ? '' : '缓存命中 ' + cacheRate,
     e && e.request_id || '—',
   ].filter(Boolean).join(' | ');
 }
@@ -1148,7 +1454,25 @@ function bindRequestLogControls() {
 }
 
 /* ── 日志（频道：全部/任务/对话/系统）─────────────────────────────── */
-async function loadLogs() {
+/* logLineHtml 单行日志 HTML。
+   loadLogs 每 5s 跑一次，原实现每轮把整个日志框 innerHTML 重写一遍：几百行文本重新
+   解析、重新布局，滚动条跳动、鼠标选中被清空——读日志时那种"卡一下"就是这么来的。
+   现在按条目键求公共前缀，只 append 新增的尾巴（见 loadLogs）。 */
+function logLineHtml(e) {
+  const lvl = /error|失败|错误/.test(e.text) ? ' e' : /warn|冷却|熔断/.test(e.text) ? ' w' : '';
+  const ts = e.ts ? new Date(e.ts).toLocaleTimeString('zh-CN', { hour12: false }) : '';
+  const ch = logCh === 'all'
+    ? '<i class="lch c-' + esc(e.ch) + '">' + esc({ task: '任务', chat: '对话', sys: '系统' }[e.ch] || e.ch) + '</i>'
+    : '';
+  return '<span class="ln' + lvl + '">' + ch + esc(ts + ' ' + e.text) + '</span>';
+}
+// logKeys 上一次渲染进日志框的条目键（顺序敏感）；logRendered 表示框里当前是「日志行」
+// 而不是占位文案——占位状态不能 append，必须整块换掉。
+let logKeys = [];
+let logRendered = false;
+async function loadLogs(quiet) {
+  if (quiet && busy.logs) return; // 上一轮还没回来，叠请求只会让两边都慢
+  busy.logs++;
   const box = $('logBox');
   const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 24;
   const limit = ($('reqLimit') && $('reqLimit').value) || 100;
@@ -1170,23 +1494,35 @@ async function loadLogs() {
     renderRequestMetrics(metrics, recent);
     const all = d.entries || [];
     const entries = all.filter(e => logCh === 'all' || e.ch === logCh);
-    box.innerHTML = entries.length
-      ? entries.map(e => {
-        const lvl = /error|失败|错误/.test(e.text) ? ' e' : /warn|冷却|熔断/.test(e.text) ? ' w' : '';
-        const ts = e.ts ? new Date(e.ts).toLocaleTimeString('zh-CN', { hour12: false }) : '';
-        const ch = logCh === 'all'
-          ? '<i class="lch c-' + esc(e.ch) + '">' + esc({ task: '任务', chat: '对话', sys: '系统' }[e.ch] || e.ch) + '</i>'
-          : '';
-        return '<span class="ln' + lvl + '">' + ch + esc(ts + ' ' + e.text) + '</span>';
-      }).join('')
-      : '<span style="color:var(--ink-3)">暂无日志</span>';
+    const keys = entries.map(e => (e.ts || '') + '\u0001' + (e.ch || '') + '\u0001' + (e.text || ''));
+    let common = 0;
+    while (common < logKeys.length && common < keys.length && logKeys[common] === keys[common]) common++;
+    if (!entries.length) {
+      // 占位文案也算一次「全量内容」：没日志时反复重写同一条文案没有意义。
+      setHTML(box, '<span style="color:var(--ink-3)">暂无日志</span>');
+      logKeys = [];
+      logRendered = false;
+    } else if (logRendered && common === logKeys.length) {
+      // 纯追加：新列表以已渲染的列表开头，只重绘尾巴（通常 1~3 行）。
+      if (common < keys.length) {
+        box.insertAdjacentHTML('beforeend', entries.slice(common).map(logLineHtml).join(''));
+        box.__html = null; // 追加绕过了 setHTML 的记忆值，作废它，避免下次误判「没变」
+        logKeys = keys;
+      }
+    } else {
+      // 换频道 / 条目被裁掉 / 首轮：整块重建一次（此后就只走追加）。
+      box.__html = null;
+      box.innerHTML = entries.map(logLineHtml).join('');
+      logRendered = true;
+      logKeys = keys;
+    }
     if (logPin && atEnd) box.scrollTop = box.scrollHeight;
     const counts = {};
     for (const e of all) counts[e.ch] = (counts[e.ch] || 0) + 1;
     $('logNote').textContent = logCh === 'all'
       ? '任务 ' + (counts.task || 0) + ' · 对话 ' + (counts.chat || 0) + ' · 系统 ' + (counts.sys || 0)
       : ({ task: '任务', chat: '对话', sys: '系统' }[logCh] || logCh) + ' ' + entries.length + ' 行';
-  } catch (e) { /* 概览已提示 */ }
+  } catch (e) { /* 概览已提示 */ } finally { busy.logs--; }
 }
 
 /* ── 用量 ─────────────────────────────────────────────────────────── */
@@ -1201,13 +1537,35 @@ function fmtNum(n) { return Number(n || 0).toLocaleString('en-US'); }
 function fmtRate(v) { return v > 0 ? (v >= 100 ? Math.round(v) : v.toFixed(1)) + ' tok/s' : '—'; }
 
 /* usPct 占比文案（0 值不显示 "0.0%"，直接 —，避免一行全是零）。 */
-/* fmtCredits 估算积分：小值（一次小请求）保留到 4 位才看得见，大值砍到 2 位。
-   0 / 缺值显示 —：0 积分与「这个模型没收录单价」在界面上不该混淆，后者带 title。 */
-function fmtCredits(v) {
-  const n = Number(v || 0);
-  if (!Number.isFinite(n) || n === 0) return '<span style="color:var(--ink-3)" title="没有可计价的调用，或该模型未收录单价">—</span>';
+/* fmtCredits 真实积分。上游流里既没有积分字段也没有单请求账单，唯一真值是**账号已用
+   额度**（窗口内差值，credits_measured）；模型/时段维度没有真值，按上游 credit_rate ×
+   token 权重分摊（credits_allocated，界面标「分摊」）。两者都没有 = 还没有额度采样，
+   显示 — 而不是 0：0 会被读成「这个模型不花积分」。 */
+function creditText(n) {
+  if (!(n > 0)) return '0';
   const s = n >= 10 ? n.toFixed(2) : n >= 0.01 ? n.toFixed(3) : n.toFixed(4);
   return s.replace(/\.?0+$/, '');
+}
+function fmtCreditText(a) {
+  const n = Number((a && a.credits) || 0);
+  if (!(a && (a.credits_measured || a.credits_allocated))) return '—';
+  if (!Number.isFinite(n)) return '—';
+  return creditText(n);
+}
+function fmtCredits(a) {
+  const n = Number((a && a.credits) || 0);
+  const measured = !!(a && a.credits_measured);
+  const allocated = !!(a && a.credits_allocated);
+  if (!Number.isFinite(n)) return '<span style="color:var(--ink-3)" title="积分值不是数字（台账里没这个字段）">—</span>';
+  if (!measured && !allocated) {
+    return '<span style="color:var(--ink-3)" title="还没有额度采样：积分取账号已用额度的差值，需要至少一次额度查询（默认 5 分钟一次）">—</span>';
+  }
+  const tip = measured
+    ? '账号额度实测差值：窗口末已用积分 − 窗口起点已用积分（上游真值）'
+    : '分摊值：窗口实测积分按上游 credit_rate × token 权重分摊（上游不报单模型积分）';
+  const mark = measured ? '' : '<span class="note">分摊</span>';
+  if (!(n > 0)) return '<span title="窗口内额度没有消耗（或续包/赠分把 used 冲回去了）">0' + mark + '</span>';
+  return '<span title="' + esc(tip) + '">' + creditText(n) + mark + '</span>';
 }
 
 function usPct(part, total) {
@@ -1239,16 +1597,70 @@ function usMixBar(prompt, completion, total) {
     '</span>';
 }
 
-/* fmtHit 缓存命中率单元格。口径与图表一致：hit / prompt，且**只在有样本的桶上算**。
-   上游没报（cache_samples=0）时显示 —，不拿 0 当 0%——「没观测到」不是「全未命中」。 */
+/* 前缀缓存三态。none=没有样本；zero=有样本但一轮前缀都没复用；on=有命中。
+   数字从哪来：**本地算**。上游 SOLO 的明文通道不报缓存字段——跨 3 个版本二进制、6 个模型、
+   3 档 TLS 指纹、同账号会话粘性实测，cache_read_input_tokens / cache_creation_input_tokens
+   恒 0，回包 metadata.prompt_cache_pool_record 恒 null、session_id 每次新生成；body 里塞
+   session_id / prompt_completion_id / prompt_cache_key，加 x-prompt-cache-key 头也全无效
+   （缓存池只在客户端加密体通道里，带 x-request-pin 时明文 body 会被拒）。
+   所以命中量由网关自己算：同账号同会话上一轮已发过、本轮原样重发的那段 messages 前缀
+   （server/local_cache.go），落在 cache_local_tokens / cache_local_samples。
+   上游真回了缓存字段时两者相加；tip 里分开写，标明哪一份是本地估算。
+   zero 态给 0.0% 而不是「未启用」：本地样本说明确实量了，只是这几轮没有共享前缀。 */
+function cacheTotals(a) {
+  const upHit = Number((a && a.cache_hit_tokens) || 0);
+  const upN = Number((a && a.cache_samples) || 0);
+  const loHit = Number((a && a.cache_local_tokens) || 0);
+  const loN = Number((a && a.cache_local_samples) || 0);
+  return { hit: upHit + loHit, samples: upN + loN, upHit: upHit, upN: upN, loHit: loHit, loN: loN };
+}
+function cacheMissTip() {
+  return '上游 SOLO 明文通道不报缓存字段（cache_read/cache_creation 实测恒 0，prompt_cache_pool_record 恒 null），' +
+    '命中量由网关本地估算：同账号同会话上一轮已发过、本轮原样重发的 messages 前缀。' +
+    '新会话第一轮没有可比对象，不出样本（显示 —），不会假装 0%。';
+}
+function cacheSourceNote(t) {
+  if (t.loN && t.upN) return '上游实测 + 本地估算';
+  if (t.loN) return '本地估算（同会话已发前缀复用）';
+  return '上游实测';
+}
+function cacheState(a) {
+  const t = cacheTotals(a);
+  if (!t.samples) return 'none';
+  const write = Number((a && a.cache_write_tokens) || 0);
+  return (t.hit || write) ? 'on' : 'zero';
+}
+
+/* fmtHit 缓存命中率：命中 token / prompt token，只在有样本时给数。 */
 function fmtHit(a) {
-  const s = Number((a && a.cache_samples) || 0);
+  const st = cacheState(a);
+  if (st === 'none') return '<span style="color:var(--ink-3)" title="' + esc(cacheMissTip()) + '">—</span>';
+  const t = cacheTotals(a);
   const pt = Number((a && a.prompt_tokens) || 0);
-  if (!s || !pt) return '<span style="color:var(--ink-3)" title="上游没报缓存字段（无样本）">—</span>';
-  const hit = Number((a && a.cache_hit_tokens) || 0);
-  const r = Math.max(0, Math.min(1, hit / pt)) * 100;
-  return '<span title="命中 ' + fmtNum(hit) + ' / prompt ' + fmtNum(pt) + '（' + s + ' 个样本）">' +
-    r.toFixed(1) + '%</span>';
+  if (!pt) return '<span style="color:var(--ink-3)" title="prompt token 为 0，算不出比例">—</span>';
+  const write = Number((a && a.cache_write_tokens) || 0);
+  const ws = Number((a && a.cache_write_samples) || 0);
+  const r = Math.max(0, Math.min(1, t.hit / pt)) * 100;
+  const tip = '命中 ' + fmtNum(t.hit) + ' / prompt ' + fmtNum(pt) + ' tok（' + t.samples + ' 个样本 · ' +
+    cacheSourceNote(t) + '）' + (ws ? ' · 上游写入 ' + fmtNum(write) + ' tok' : '');
+  return '<span title="' + esc(tip) + '">' + r.toFixed(1) + '%</span>';
+}
+
+// cacheKpiValue / cacheKpiSub：用量页「缓存命中」卡，口径同 fmtHit（本地估算）。
+function cacheKpiValue(a) {
+  const st = cacheState(a);
+  if (st === 'none') return '—';
+  const pt = Number((a && a.prompt_tokens) || 0);
+  if (!pt) return '—';
+  const t = cacheTotals(a);
+  return (Math.max(0, Math.min(1, t.hit / pt)) * 100).toFixed(1) + '%';
+}
+function cacheKpiSub(a) {
+  const st = cacheState(a);
+  if (st === 'none') return '还没有可比样本（新会话第一轮不算）';
+  const t = cacheTotals(a);
+  return '命中 ' + fmtNum(t.hit) + ' tok / prompt ' + fmtNum(Number((a && a.prompt_tokens) || 0)) +
+    ' tok · ' + cacheSourceNote(t);
 }
 
 /* 用量明细：账号 / 模型两个维度共用一张表 + 页内切换（TRAE 只有这两维，没有 WB 的「按域」）。 */
@@ -1275,10 +1687,13 @@ function usDimHead(dim) {
   return '<tr><th class="mark" aria-hidden="true"></th><th>' + esc(m.title) + '</th>' +
     '<th class="num">请求</th><th class="num">失败</th>' +
     '<th class="num">Prompt</th><th class="num">Completion</th><th class="num">合计</th>' +
-    '<th class="num">缓存命中率</th>' +
-    '<th class="num" title="按官方计费公式推算：输入/输出/缓存命中 token × 各自单价（积分/百万）。' +
-    '上游 token_usage 帧里没有积分字段，所以这是估算，不是回报值；未收录单价的模型不计入。">' +
-    '积分≈</th>' +
+    '<th class="num" title="命中 token / prompt token。上游 SOLO 明文通道不报缓存字段（实测恒 0），' +
+    '命中量由网关本地估算：同账号同会话上一轮已发过、本轮原样重发的 messages 前缀；' +
+    '新会话第一轮没有可比对象，不出样本（显示 —）。">缓存命中（本地估算）</th>' +
+    '<th class="num" title="真实积分：上游流里没有积分字段也没有单请求账单，唯一真值是账号已用额度。' +
+    '账号维度与总计=窗口内额度差值（实测，含同一个号在别的客户端上的消耗）；' +
+    '模型/时段维度=本网关有流量账号的实测积分按上游 credit_rate×token 权重分摊（标「分摊」）。' +
+    '还没有额度采样时显示 —。">积分</th>' +
     (m.withPerf ? '<th class="num">均延迟</th><th class="num">均速率</th>' : '') +
     '</tr>';
 }
@@ -1304,7 +1719,7 @@ function usRow(name, sub, a, withPerf) {
     '<td class="num">' + fmtTok(a.total_tokens) +
     usMixBar(a.prompt_tokens, a.completion_tokens, a.total_tokens) + '</td>' +
     '<td class="num">' + fmtHit(a) + '</td>' +
-    '<td class="num">' + fmtCredits(a.credits) + '</td>' +
+    '<td class="num">' + fmtCredits(a) + '</td>' +
     (withPerf
       ? '<td class="num">' + fmtMs(a.avg_latency_ms) + '</td>' +
         '<td class="num">' + fmtRate(a.avg_tokens_per_second) + '</td>'
@@ -1312,7 +1727,7 @@ function usRow(name, sub, a, withPerf) {
     '</tr>';
 }
 function usEmpty(tb, cols, msg) {
-  tb.innerHTML = '<tr><td colspan="' + cols + '"><div class="empty">' + esc(msg) + '</div></td></tr>';
+  setHTML(tb, '<tr><td colspan="' + cols + '"><div class="empty">' + esc(msg) + '</div></td></tr>');
 }
 
 /* ── 用量时序图（抄自 WorkBuddy 面板那张 SVG，砍掉缓存命中率线）────────────
@@ -1347,12 +1762,13 @@ function usageChartSVG(series) {
     const t = usagePointTime(p && p.t);
     if (!t) continue;
     const pt = Number(p.prompt_tokens || 0), ct = Number(p.completion_tokens || 0);
-    const hit = Number(p.cache_hit_tokens || 0), samples = Number(p.cache_samples || 0);
+    const ct2 = cacheTotals(p);
+    const st = cacheState(p);
     pts.push({
       ms: t.ms, label: t.label, pt, ct, tt: Number(p.total_tokens || 0) || pt + ct,
-      // 命中率只在「确实观测到缓存字段」的片上算；上游没报就是 null，线在那里断开——
-      // 0% 命中与「没观测到」是两件事（同 WB 面板的口径）。
-      rate: samples > 0 && pt > 0 ? Math.min(1, hit / pt) : null,
+      // 命中率只在 on 态的片上算：没样本（新会话第一轮）与 zero（有样本但没复用）都断线，
+      // 不把「没有前缀复用」画成一条贴基线的 0% 折线。
+      rate: st === 'on' && pt > 0 ? Math.min(1, ct2.hit / pt) : null,
     });
   }
   if (!pts.length) return '<div class="us-empty">这个窗口内还没有调用。</div>';
@@ -1424,10 +1840,21 @@ function usageChartSVG(series) {
 function renderUsageChart(series) {
   const host = $('usChart');
   if (!host) return;
-  host.innerHTML = usageChartSVG(series);
-  $('usChartNote').textContent = (series || []).length
-    ? '堆叠柱：输入 + 输出，共 ' + series.length + ' 个时间片' : '';
+  // 图是 SVG 字符串拼出来的：序列没变就别重拼（轮询每 5s 会调它一次）。
+  const sig = JSON.stringify(series || []);
+  if (sig !== usChartSig) {
+    usChartSig = sig;
+    host.__html = null;
+    setHTML(host, usageChartSVG(series));
+  }
+  const s = series || [];
+  // 整个窗口都没有命中（本地样本为 0 或一轮没复用）时明说一句：断线是没数据，不是没画。
+  const anyHit = s.some(p => cacheState(p) === 'on');
+  setText($('usChartNote'), !s.length ? ''
+    : '堆叠柱：输入 + 输出，共 ' + s.length + ' 个时间片' +
+      (anyHit ? '' : ' · 这个窗口没有前缀复用，不画命中率线'));
 }
+let usChartSig = null;
 
 /* renderUsageDim 用量明细（账号/模型维度切换 + 排序），数据一次拉全，切换零请求。 */
 let usDim = 'account', usSort = 'total', usageData = null;
@@ -1435,17 +1862,17 @@ function renderUsageDim() {
   const d = usageData || {};
   const m = US_DIMS[usDim] || US_DIMS.account;
   const rows = usSortRows(d[m.key] || [], usSort);
-  $('usDimTabs').innerHTML = usTabsHtml(US_DIM_TABS, usDim, {
+  setHTML($('usDimTabs'), usTabsHtml(US_DIM_TABS, usDim, {
     account: (d.by_account || []).length,
     model: (d.by_model || []).length,
-  });
-  $('usDimHead').innerHTML = usDimHead(usDim);
-  $('usDimBody').innerHTML = rows.map(x =>
+  }));
+  setHTML($('usDimHead'), usDimHead(usDim));
+  setHTML($('usDimBody'), rows.map(x =>
     usRow(usDim === 'account' ? (x.extra || String(x.key || '').slice(0, 8)) : x.key,
       usDim === 'account' ? String(x.key || '').slice(0, 8) : '',
       x, m.withPerf)
-  ).join('') || '<tr><td colspan="' + (m.withPerf ? 11 : 9) + '"><div class="empty">这个窗口内还没有调用</div></td></tr>';
-  $('usDimNote').textContent = rows.length + ' 行 · 请求数含失败尝试';
+  ).join('') || '<tr><td colspan="' + (m.withPerf ? 11 : 9) + '"><div class="empty">这个窗口内还没有调用</div></td></tr>');
+  setText($('usDimNote'), rows.length + ' 行 · 请求数含失败尝试');
 }
 
 function renderUsage(d) {
@@ -1459,9 +1886,11 @@ function renderUsage(d) {
   const okRate = reqs ? (reqs - errs) / reqs * 100 : null;
   // 构成条要的是合法 CSS 宽度，usPct 在无样本时返回 "—"，不能直接拼进 style。
   const pctW = (part) => total ? Math.max(0, Math.min(100, Number(part || 0) / total * 100)).toFixed(2) + '%' : '0%';
-  // 六张卡：主指标用强调色，completion 用成功色（与图表里的绿柱呼应），
+  // 七张卡：主指标用强调色，completion 用成功色（与图表里的绿柱呼应），
   // 失败/延迟只在有值时上语义色——全绿全黄的仪表盘等于没有重点。
-  $('usStats').innerHTML =
+  // 「缓存命中」三态（无样本 — / 有样本 0.0% / 有命中百分比）见 cacheState；命中量是
+  // 上游实测 + 本地估算（同会话已发前缀复用），口径由 cacheSourceNote 写进 title。
+  setHTML($('usStats'),
     usKpi(fmtTok(reqs), '请求数', 'c-accent', errs ? '其中失败 ' + fmtNum(errs) + ' 次' : '全部成功') +
     usKpi(fmtTok(total), '总 token', 'c-accent',
       'prompt ' + usPct(pt, total) + ' · completion ' + usPct(ct, total),
@@ -1473,8 +1902,9 @@ function renderUsage(d) {
       okRate == null ? '—' : (errs ? '成功率 ' + okRate.toFixed(1) + '%' : '成功率 100%')) +
     usKpi(fmtMs(t.avg_latency_ms), '平均延迟', 'c-soft',
       t.avg_tokens_per_second ? '吐字 ' + fmtRate(t.avg_tokens_per_second) : '无速率样本') +
-    usKpi(fmtCredits(t.credits).replace(/<[^>]+>/g, ''), '估算积分', 'c-warn',
-      '按官方单价推算，不是上游回报值');
+    usKpi(fmtCreditText(t), '实测积分', 'c-warn',
+      t.credits_measured ? '账号已用额度差值（上游真值，含其他客户端消耗）' : '还没有额度采样（额度查询每 5 分钟一次）') +
+    usKpi(cacheKpiValue(t), '缓存命中', 'c-soft', cacheKpiSub(t)));
 
   // 卡片、明细表与时序图全部按所选窗口统计（切窗口数字随之变化）。
   const win = usHours === '0' ? '全部历史' : '近 ' + usHours + ' 小时'
@@ -1482,7 +1912,7 @@ function renderUsage(d) {
   const note = win + ' · ' + fmtNum(usageData.buckets) + ' 个分桶' +
     (usageData.since ? ' · 数据自 ' + String(usageData.since).replace('T', ' ') : '') +
     (usageData.file_bytes ? ' · 文件 ' + (usageData.file_bytes / 1024).toFixed(1) + ' KB' : '');
-  $('usNote').textContent = note;
+  setText($('usNote'), note);
   $('usNote').title = note; // 窄屏单行截断时靠悬停看全
 
   renderUsageDim();
@@ -1491,20 +1921,22 @@ function renderUsage(d) {
   const series = usageData.series || [];
   if (series.length) {
     // 时段标签走 usagePointTime（图表同一套）：直接塞分桶键会显示成 "2026-10-03T14"。
-    $('usSeriesBody').innerHTML = series.map(p => usRow(
-      (usagePointTime(p.t) || {}).label || p.t, p.scope === 'day' ? '日' : '小时', p)).join('');
+    setHTML($('usSeriesBody'), series.map(p => usRow(
+      (usagePointTime(p.t) || {}).label || p.t, p.scope === 'day' ? '日' : '小时', p)).join(''));
   } else usEmpty($('usSeriesBody'), 9, '这个窗口内还没有调用');
-  $('usSeriesNote').textContent = usHours === '0' ? '全部历史（含折叠日桶）' : '按小时分片';
+  setText($('usSeriesNote'), usHours === '0' ? '全部历史（含折叠日桶）' : '按小时分片');
   renderUsageChart(series);
 }
 
 async function loadUsage(quiet) {
+  if (quiet && busy.usage) return; // 上一轮没回来就跳过这一轮（手动刷新不受限）
+  busy.usage++;
   try {
     const d = await api('usage?hours=' + encodeURIComponent(usHours));
     renderUsage(d);
   } catch (e) {
     if (!quiet) toast('读取用量失败：' + e.message, 'err');
-  }
+  } finally { busy.usage--; }
 }
 
 /* ── 配置 ─────────────────────────────────────────────────────────── */
@@ -2146,7 +2578,7 @@ function start() {
     if (document.hidden) return;
     if (view === 'accounts') loadOverview(true);
     if (view === 'usage') loadUsage(true);
-    if (view === 'logs') loadLogs();
+    if (view === 'logs') loadLogs(true);
   }, 5000);
 }
 
@@ -2407,8 +2839,25 @@ function checkinMsg(rs, accounts) {
   // 模型卡片：点一下就把模型名拿走。用委托而不是给每张卡片绑 onclick——
   // 列表每次筛选都整块重渲染，绑在元素上的处理器会被一起丢掉。
   $('mdCols').addEventListener('click', (e) => {
+    // 开关先判：卡片本身也带 data-copy，晚一步判就会「点开关顺手把模型名复制走」。
+    const sw = e.target.closest('[data-md-toggle]');
+    if (sw) { toggleModel(sw.dataset.mdToggle, !sw.classList.contains('off')); return; }
+    // 卡片里现在有输入框（别名）和按钮，点它们不能顺手复制模型名。
+    if (e.target.closest('input, button, textarea')) return;
     const el = e.target.closest('[data-copy]');
     if (el) copyText(el.dataset.copy);
+  });
+  // 卡片上的别名输入框：回车或失焦即保存（change 在两者都触发，不用另接 keydown）。
+  // 只在值真的变了才提交——点进点出不该打一次保存、弹一次「已保存」。
+  $('mdCols').addEventListener('change', (e) => {
+    const inp = e.target.closest('[data-md-map]');
+    if (!inp || inp.value === inp.defaultValue) return;
+    inp.defaultValue = inp.value; // 先记下，避免连点两次提交同一份
+    setModelAliases(inp.dataset.mdMap, inp.value);
+  });
+  // 回车别冒泡成别的快捷键（比如全局搜索），保存交给 change。
+  $('mdCols').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.target.closest('[data-md-map]')) { e.preventDefault(); e.target.blur(); }
   });
 
   // 测速页的模型选择器

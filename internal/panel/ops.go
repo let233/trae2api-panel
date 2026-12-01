@@ -110,7 +110,7 @@ func (p *Panel) verifyToken(uid string, a *auth.Auth) (string, error) {
 	// 不另写一份换算）：否则用户点完「刷新」看到额度还是旧的，会以为 Token 没生效。
 	if u, uerr := p.cfg.Upstream.UserEntUsageDetail(a); uerr == nil {
 		p.cfg.Pool.SetBalance(uid, pool.Balance{
-			Unit: u.Unit, Remain: u.Remain, Total: u.Total,
+			Unit: u.Unit, Remain: u.Remain, Total: u.Total, Used: u.Used,
 			UsedUSD: u.UsedUSD, LimitUSD: u.LimitUSD,
 			ExpireCredits: u.ExpireCredits,
 		}, u.Expire)

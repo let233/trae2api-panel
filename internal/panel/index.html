@@ -793,7 +793,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
   /* 复制提示只在悬停时出现：常驻会把「倍率」挤走，而倍率是选模型时真正要看的数。 */
   .md-item .md-copy { opacity: 0; color: var(--ink-3); font-size: 10.5px; white-space: nowrap; }
   .md-item:hover .md-copy { opacity: 1; }
-  .md-item-head { display: flex; align-items: baseline; gap: 8px; }
+  .md-item-head { display: flex; align-items: center; gap: 8px; }
   .md-item-id { flex: 1; min-width: 0; font: 600 12.5px var(--mono); overflow-wrap: anywhere; }
   .md-rate { font: 600 12px var(--mono); font-variant-numeric: tabular-nums;
     color: var(--ink-2); white-space: nowrap; }
@@ -805,6 +805,42 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
   /* 胶囊现在跟在 meta 行里（见 mdRowHtml），.md-caps 只留给空值兜底。 */
   .md-caps { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
   .md-item-meta .tag { margin: 1px 0; }
+  /* 开关：卡片头上一枚胶囊。关掉的卡片整块压暗 + ID 划掉——一列四十张卡片，
+     光靠一个「已关闭」小字扫不出来哪些现在不提供。 */
+  .md-item.off { opacity: .6; }
+  .md-item.off .md-item-id { text-decoration: line-through; text-decoration-thickness: 1px; }
+  /* 开关：带滑块的真开关，不是一枚状态胶囊——卡片的默认状态是「开」，
+     滑块位置本身就在说「这里可以关掉」。文案给「可用/已关闭」，滑块给状态，
+     两样都有才不用猜。 */
+  .md-tgl { flex: none; display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px 2px 3px;
+    border: 1px solid var(--line); border-radius: 999px; background: var(--surface);
+    font: 10.5px/1 var(--sans); color: var(--ink-2); white-space: nowrap; cursor: pointer;
+    user-select: none; }
+  .md-tgl:hover { border-color: var(--line); background: var(--surface-2); }
+  .md-tgl-knob { position: relative; width: 22px; height: 12px; border-radius: 999px;
+    background: var(--line); transition: background .12s ease; }
+  .md-tgl-knob::after { content: ''; position: absolute; top: 1px; left: 1px; width: 10px;
+    height: 10px; border-radius: 50%; background: #fff; transition: transform .12s ease; }
+  .md-tgl.on { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
+  .md-tgl.on .md-tgl-knob { background: var(--ok); }
+  .md-tgl.on .md-tgl-knob::after { transform: translateX(10px); }
+  .md-tgl.off { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, transparent); }
+  .md-tgl.off .md-tgl-knob { background: var(--bad); }
+  /* 悬停时颜色翻成「点一下会变成的样子」：能关的提示能开，能开的提示能关。 */
+  .md-tgl.on:hover { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, transparent); }
+  .md-tgl.off:hover { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
+
+  /* 模型卡片里的「别名」输入框：客户端拿这些名字请求，网关就打到这张卡片的模型。
+     一行一个模型各管各的，不再是另开的 k→v 表单。常驻但压得很轻——没配过的卡片
+     只有占位符，配过的才描一圈绿边（.has），扫一眼能看出哪些模型挂了别名。 */
+  .md-item-map { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+  .md-map-lbl { flex: none; color: var(--ink-3); font-size: 10.5px; }
+  .md-map-in { flex: 1; min-width: 0; font: 11px var(--mono); padding: 3px 6px;
+    border: 1px solid var(--line-soft); border-radius: 6px; background: var(--surface);
+    color: var(--ink); }
+  .md-map-in::placeholder { color: var(--ink-3); }
+  .md-map-in.has { border-color: color-mix(in srgb, var(--ok) 35%, var(--line-soft)); }
+  .md-map-in:focus { outline: none; border-color: var(--line); background: var(--surface-2); }
   .md-cols > .empty, .md-col-body > .empty { padding: 26px 12px; font-size: 12px; }
 
   /* ── 模型测速 ─────────────────────────────────────────────────── */
@@ -1024,6 +1060,8 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <h3>模型列表</h3>
           <span class="grow"></span>
           <span class="note" id="mdNote">实时查询上游</span>
+          <!-- 开关和别名都在卡片里，界面上一眼看不出来能点，这里点明一次。 -->
+          <span class="note" id="mdHint">卡片右侧的开关=启用/停用（每条模型各自一个，-max 大窗口档也是）；卡片底部「别名」=客户端可用的模型名</span>
           <button class="xs" id="btnModels">重新获取</button>
         </header>
         <div class="fbar" id="mdFilter">
@@ -1043,6 +1081,8 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <span class="note" id="mdCount"></span>
           <button class="xs ghost" id="mdReset" title="清空全部筛选条件">重置</button>
         </div>
+        <!-- 模型映射不再单独占一块表单：每张模型卡片底下就有「别名」输入框，
+             填的客户端名直接指向这张卡片的模型。理由见 app.js 的 mdMapInputHtml。 -->
         <!-- 通道即列：上游按 function 分组（solo_work_lite=Work / solo_coder=Coder），
              一个通道一列，列头带计数。同一模型若两条线都可用，两列各出现一次——
              这比在行尾挂一个「通道」标签更能说明「这条线现在有哪些模型」。 -->
@@ -1396,7 +1436,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         <table class="acc us">
           <thead><tr>
             <th class="mark" aria-hidden="true"></th>
-            <th>时段</th><th>请求</th><th>失败</th><th>Prompt</th><th>Completion</th><th>合计</th><th>缓存命中率</th><th title="按官方计费公式推算，不是上游回报值；未收录单价的模型不计入">积分≈</th>
+            <th>时段</th><th>请求</th><th>失败</th><th>Prompt</th><th>Completion</th><th>合计</th><th title="前缀缓存命中 token / prompt token。上游明文通道不报缓存字段，命中量由网关本地估算：同账号同会话上一轮已发过、本轮原样重发的 messages 前缀；新会话第一轮无样本显示 —">缓存命中（本地估算）</th><th title="窗口实测积分按上游 credit_rate × token 权重分摊（上游不报单请求、单模型积分）；没有额度采样时显示 —">积分</th>
           </tr></thead>
           <tbody id="usSeriesBody"></tbody>
         </table>
@@ -1463,7 +1503,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <thead><tr>
               <th>时间</th><th>结果</th><th>模型</th><th>账号</th>
               <th>来源 IP</th><th>User-Agent</th>
-              <th class="num">耗时</th><th class="num">Token</th><th>工具</th><th class="num">积分</th><th>请求 ID</th>
+              <th class="num">耗时</th><th class="num">Token</th><th>工具</th><th class="num" title="前缀缓存命中率（命中 token / prompt token）。上游不报缓存，命中量本地估算：同会话已发前缀复用；无样本显示 —">缓存</th><th>请求 ID</th>
             </tr></thead>
             <tbody id="reqBody"></tbody>
           </table>

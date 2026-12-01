@@ -224,6 +224,9 @@ type Pool struct {
 	pickSeq uint64
 	// randInt64N 抽签随机源（nil = math/rand/v2）。见 SetRandInt64N。
 	randInt64N func(int64) int64
+	// balanceHook 额度快照回调（用量台账的真实积分采样点，见 SetBalanceHook）。
+	// 每次 SetBalance 都会调用它——上游按账号计费，这是拿到「已用积分」的唯一时机。
+	balanceHook func(uid string, b Balance)
 }
 
 // SetRandInt64N 注入抽签随机源：返回 0 即「权重最高者中签」（改造前的取最大语义），
@@ -668,6 +671,10 @@ type Balance struct {
 	Unit   string // "credit"（默认）| "usd"
 	Remain int64  // 积分口径
 	Total  int64
+	// Used 积分口径的**已用量原值**（上游小数，实测 4 位，例如 0.0003）。
+	// 保留它是为了用量台账的「真实积分」：Total-Remain 只有整数分辨率，扣不满 1 分的
+	// 请求在它眼里等于没扣，采样会恒等 0。0 表示「上游没给小数已用」，此时回退整数差值。
+	Used float64
 	// 美元口径（Unit="usd"）。Free plan 实测 used=0.00059，必须留小数。
 	UsedUSD  float64
 	LimitUSD float64
@@ -675,14 +682,26 @@ type Balance struct {
 	ExpireCredits int64
 }
 
+// SetBalanceHook 注册额度快照回调。用量台账靠它把每次额度查询落成一条积分采样
+// （真实积分 = 账号已用积分的窗口差值，见 internal/usage 的 credit.go）。
+// 传 nil 取消。回调在池锁**之外**执行，允许它落盘/排序。
+func (p *Pool) SetBalanceHook(fn func(uid string, b Balance)) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.balanceHook = fn
+	p.mu.Unlock()
+}
+
 // SetBalance 写一个账号的额度快照（口径感知版，取代只有积分口径的 SetCreditsExpire）。
 //
 // unit 为空按 credit 处理：签到路径只算积分，走老逻辑不会把国际号写成 usd。
 func (p *Pool) SetBalance(uid string, b Balance, expire int64) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok {
+		p.mu.Unlock()
 		return
 	}
 	unit := b.Unit
@@ -701,6 +720,14 @@ func (p *Pool) SetBalance(uid string, b Balance, expire int64) {
 	e.expire = expire
 	e.expireCredits = b.ExpireCredits
 	p.saveLocked()
+	hook := p.balanceHook
+	p.mu.Unlock()
+	// 回调放到锁外：它要写用量台账（自己一把锁 + 排序），持锁做这些只会让额度刷新
+	// 期间取号被拖住。回调里不要回调 Pool，否则要重入死锁。
+	if hook != nil {
+		b.Unit = unit
+		hook(uid, b)
+	}
 }
 
 // Cooldown 冷却账号至 now+d（通用入口：计划冷却/签到域之外的显式冷却走它）。

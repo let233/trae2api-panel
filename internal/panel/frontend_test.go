@@ -55,7 +55,13 @@ function fnLabel(fn) { return FN_LABEL[fn] || fn || '—'; }
 		extractJSFunc(t, src, "switchLabel") + "\n" +
 		extractJSFunc(t, src, "thinkCell") + "\n" +
 		extractJSFunc(t, src, "mdCaps") + "\n" +
+		extractJSFunc(t, src, "mdKey") + "\n" +
+		extractJSFunc(t, src, "mdSwitchHtml") + "\n" +
+		extractJSFunc(t, src, "mdAliasRows") + "\n" +
+		extractJSFunc(t, src, "mdAliasNamesFor") + "\n" +
+		extractJSFunc(t, src, "mdMapInputHtml") + "\n" +
 		extractJSFunc(t, src, "mdRowHtml") + `
+const mdSet = { ready: true, disabled: [], aliases: { 'gpt-4o': 'glm-5.2' } };
 const maxRow = mdRowHtml({ id: 'cn:glm-5.2-max', name: 'GLM-5.2', context_length: 1000000, max: true });
 assert.ok(maxRow.includes('Max 上下文'), 'Max 档行没标记: ' + maxRow);
 const baseRow = mdRowHtml({ id: 'cn:glm-5.2', name: 'GLM-5.2', context_length: 116000 });
@@ -64,6 +70,78 @@ assert.ok(!baseRow.includes('Max 上下文'), '普通行不该有 Max 标记: ' 
 const paidRow = mdRowHtml({ id: 'intl:gpt-6.1-sol', name: 'GPT-6.1-Sol', paid_only: true });
 assert.ok(paidRow.includes('需订阅'), '订阅专享模型没标记: ' + paidRow);
 assert.ok(!baseRow.includes('需订阅'), '普通模型不该有需订阅标记: ' + baseRow);
+`
+	out, err := exec.Command(node, "-e", driver).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node 断言失败: %v\n%s", err, out)
+	}
+}
+
+// TestModelSwitchAndAliases 模型开关/映射的前端纯逻辑：开关按**裸名**判定（去域前缀、
+// 去 -max 后缀、转小写，与 Go 侧 modelBareName 同口径）；Max 档不给独立开关（网关按裸名
+// 管，单独关做不到，给了就是骗人）；表单行 ↔ 别名表要丢掉空行与自映射。
+func TestModelSwitchAndAliases(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("无 node，跳过模型开关断言")
+	}
+	raw, err := os.ReadFile("app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(raw)
+	driver := `const assert = require('assert');
+` + extractJSFunc(t, src, "esc") + "\n" +
+		extractJSFunc(t, src, "mdKey") + "\n" +
+		extractJSFunc(t, src, "mdSwitchHtml") + "\n" +
+		extractJSFunc(t, src, "mdAliasRows") + "\n" +
+		extractJSFunc(t, src, "mdAliasNamesFor") + "\n" +
+		extractJSFunc(t, src, "mdAliasFromText") + "\n" +
+		extractJSFunc(t, src, "mdMapInputHtml") + `
+const mdSet = { ready: true, disabled: [], aliases: { 'gpt-4o': 'glm-5.2', 'claude-3': 'kimi-k3' } };
+assert.strictEqual(mdKey('cn:glm-5.2'), 'glm-5.2');
+assert.strictEqual(mdKey('intl:GPT-5.2-max'), 'gpt-5.2-max', 'Max 档是另一条，键要带后缀');
+assert.strictEqual(mdKey(''), '');
+
+// 开关：真开关（带滑块），不是状态胶囊；点一下由 data-md-toggle 带上裸名。
+const onRow = mdSwitchHtml({ id: 'cn:glm-5.2' });
+assert.ok(onRow.indexOf('data-md-toggle="glm-5.2"') >= 0, '开着的模型没有开关: ' + onRow);
+assert.ok(onRow.indexOf('class="md-tgl on"') >= 0, '默认应为可用: ' + onRow);
+assert.ok(onRow.indexOf('md-tgl-knob') >= 0, '开关没有滑块: ' + onRow);
+assert.ok(onRow.indexOf('aria-checked="true"') >= 0, '缺少 aria 状态: ' + onRow);
+const offRow = mdSwitchHtml({ id: 'cn:glm-5.2', disabled: true });
+assert.ok(offRow.indexOf('class="md-tgl off"') >= 0, '关闭的模型没标成 off: ' + offRow);
+assert.ok(offRow.indexOf('aria-checked="false"') >= 0, '缺少 aria 状态: ' + offRow);
+
+// Max 档是真开关，键带 -max：关它不影响普通档。
+const maxRow = mdSwitchHtml({ id: 'cn:glm-5.2-max', max: true });
+assert.ok(maxRow.indexOf('data-md-toggle="glm-5.2-max"') >= 0, 'Max 档应有自己的开关: ' + maxRow);
+assert.ok(maxRow.indexOf('class="md-tgl on"') >= 0, 'Max 档默认应为可用: ' + maxRow);
+assert.ok(maxRow.indexOf('inherit') < 0, 'Max 档不该再是只读胶囊: ' + maxRow);
+
+assert.strictEqual(mdSwitchHtml({}), '', '没有 id 的条目不该渲染开关');
+
+// 卡片别名输入框：直接挂在要映射到的模型上，Max 档不给（跟上级共用）。
+const mapRow = mdMapInputHtml({ id: 'cn:glm-5.2' });
+assert.ok(mapRow.indexOf('data-md-map="glm-5.2"') >= 0, '卡片没有别名输入框: ' + mapRow);
+assert.ok(mapRow.indexOf('value="gpt-4o"') >= 0, '已配的别名没回显: ' + mapRow);
+assert.ok(mapRow.indexOf('has') >= 0, '配了别名的输入框没描边: ' + mapRow);
+const maxMap = mdMapInputHtml({ id: 'cn:glm-5.2-max' });
+assert.ok(maxMap.indexOf('data-md-map="glm-5.2-max"') >= 0, 'Max 档也该有自己的别名框: ' + maxMap);
+assert.strictEqual(mdMapInputHtml({}), '', '没有 id 的条目不该渲染别名框');
+
+// 文本 → 整张别名表：逗号/空白都算分隔，键归一为小写，自映射丢掉，
+// 且只替换指向本模型的旧键（别的模型的映射不能被顺手删掉）。
+const next = mdAliasFromText({ 'gpt-4o': 'glm-5.2', 'claude-3': 'kimi-k3' }, 'glm-5.2',
+  ' GPT-5.2 , gpt-4o,, glm-5.2 ');
+assert.deepStrictEqual(next, { 'claude-3': 'kimi-k3', 'gpt-5.2': 'glm-5.2', 'gpt-4o': 'glm-5.2' },
+  '别名表重建不对: ' + JSON.stringify(next));
+assert.deepStrictEqual(mdAliasNamesFor('glm-5.2'), ['gpt-4o'], '回读别名不对: ' + mdAliasNamesFor('glm-5.2'));
+
+const rows = mdAliasRows({ b: 'x', a: 'y' });
+assert.deepStrictEqual(rows.map(r => r.from), ['a', 'b'], '别名没按客户端名排序');
+assert.strictEqual(rows[0].to, 'y');
+assert.deepStrictEqual(mdAliasRows(null), []);
 `
 	out, err := exec.Command(node, "-e", driver).CombinedOutput()
 	if err != nil {
@@ -154,7 +232,10 @@ global.fmtNum = (n) => String(n);
 global.isUSD = (a) => a.realm === 'intl';
 const EXP_HEAD = 3;
 let expOpen = false;
-` + extractJSFunc(t, src, "renderExpiry") + "\n" +
+let expNote = null;
+` + extractJSFunc(t, src, "setHTML") + "\n" +
+		extractJSFunc(t, src, "setText") + "\n" +
+		extractJSFunc(t, src, "renderExpiry") + "\n" +
 		extractJSFunc(t, src, "applyExpToggle") + `
 const accts = [];
 for (let i = 1; i <= 5; i++) {

@@ -1655,6 +1655,10 @@ type EntUsage struct {
 	Unit string // UnitCredit | UnitUSD
 	// 积分口径（Unit=UnitCredit 时有效）
 	Remain, Total int64
+	// Used 积分口径的**已用量**，保留上游小数（credits_amount / consumed_amount 实测 4 位）。
+	// 必须 float：一条小请求只扣 0.0003 分，Total-Remain 走 int64 会把它截成 0，用量页
+	// 的「真实积分」就恒等于 0（这正是 2026-12-02 排查到的假 0）。
+	Used float64
 	// 美元口径（Unit=UnitUSD 时有效）
 	UsedUSD, LimitUSD float64
 	Expire            int64
@@ -1841,6 +1845,9 @@ func (c *Client) userEntUsageDetailFrom(a *auth.Auth, fetch func(*auth.Auth) (en
 			continue
 		}
 		l := int64(limit)
+		// 已用量按上游原值累加（float）：Total-Remain 只有整数分辨率，扣不满 1 分的
+		// 请求在它眼里等于没扣。
+		u.Used += p.Usage.CreditsAmount
 		usedCredits := int64(p.Usage.CreditsAmount)
 		if remain := l - usedCredits; remain > 0 {
 			// 与 CreditPackages 同口径：单包剩余不报负数（超支的包不该把别的包的余额抵掉）。
@@ -1867,6 +1874,7 @@ func (c *Client) userEntUsageDetailFrom(a *auth.Auth, fetch func(*auth.Auth) (en
 			u.LimitUSD, u.UsedUSD = sm.TotalAmount, sm.ConsumedAmount
 		} else {
 			u.Total = int64(sm.TotalAmount)
+			u.Used = sm.ConsumedAmount
 			if u.Remain = u.Total - int64(sm.ConsumedAmount); u.Remain < 0 {
 				u.Remain = 0
 			}

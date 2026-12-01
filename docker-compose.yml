@@ -1,5 +1,8 @@
 services:
   tw2api:
+    # 有镜像就直接拉（amd64/arm64 多架构）；要本地构建就 `docker compose up -d --build`，
+    # build 段留着，`image:` 只决定「不构建时拉哪个」。
+    image: ghcr.io/let233/trae2api-panel:latest
     build: .
     container_name: traework2api
     restart: unless-stopped

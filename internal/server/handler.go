@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"traework2api/internal/auth"
@@ -83,6 +84,14 @@ type Handler struct {
 	paidMu     sync.Mutex
 	paidFree   map[string]bool
 	planDenied map[string]time.Time
+
+	// mst 模型开关/别名（面板可改，热生效）。整份替换式覆盖，读侧无锁走 atomic。
+	// 空值 = 全放行 + 只用内置别名表，与「没配过」等价。
+	mst atomic.Pointer[modelSettings]
+
+	// lcache 本地前缀缓存估算（见 local_cache.go）：上游明文通道不报缓存字段，
+	// 命中量在网关侧按「同账号同会话上一轮已发过、本轮原样重发的前缀」算。
+	lcache *prefixCache
 }
 
 // NewHandler 构建 handler。
@@ -96,7 +105,8 @@ func NewHandler(cfg Config) *Handler {
 	if cfg.DefaultModel == "" {
 		cfg.DefaultModel = upstream.DefaultConfigName
 	}
-	h := &Handler{cfg: cfg, mux: http.NewServeMux(), paidFree: map[string]bool{}, planDenied: map[string]time.Time{}}
+	h := &Handler{cfg: cfg, mux: http.NewServeMux(), paidFree: map[string]bool{}, planDenied: map[string]time.Time{}, lcache: newPrefixCache()}
+	h.ApplyModelSettings(ModelSettings{}) // 先落一份空设置：读侧永远不判 nil
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	h.mux.HandleFunc("POST /v1/responses", h.withAuth(h.responses))
 	h.mux.HandleFunc("POST /v1/messages", h.withAnthropicAuth(h.messages))
@@ -253,32 +263,53 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 //	"glm-5.2__dev"（内部名）        → 去掉后缀映射回 config_name
 //	"auto" / ""                     → 默认模型
 //	其他未知                        → 400
-func (h *Handler) mapModel(model, realm string) (string, error) {
+//
+// 面板「模型列表」页的两项设置在这里生效：映射表（aliases）优先于真名解析与内置别名表，
+// 每个出口再用 pickModel 过一遍开关（disabled）——关掉的模型无论走哪条入径都 400。
+// maxOn 说明这一发要的是 Max 档（max_context:true 或 <模型>-max 名）：开关按档判，
+// 关掉 -max 不能连累普通档，也不能被 max_context 这种写法绕过去。
+func (h *Handler) mapModel(model, realm string, maxOn bool) (string, error) {
 	model = strings.TrimSpace(model)
 	if model == "" || model == "auto" {
 		// 网页端的「TraeWork Auto Model」= 各地区各自的旗舰：国际账号上没有 glm-5.2，
 		// 反之国内账号上没有 gpt-5.2。国内版保留面板里可配的默认模型。
 		if realm == auth.RealmIntl {
-			return upstream.DefaultConfigNameIntl, nil
+			return h.pickModel(upstream.DefaultConfigNameIntl, upstream.DefaultConfigNameIntl, false)
 		}
-		return h.runtime().DefaultModel, nil
+		def := h.runtime().DefaultModel
+		return h.pickModel(def, def, false)
 	}
 	// 去掉内部名后缀（__dev / __max 等）
 	base := model
 	if i := strings.Index(model, "__"); i >= 0 {
 		base = model[:i]
 	}
+	// 名字本身被关掉就直接拒：否则一个被关掉的客户端名还能顺着内置别名（claude-* / gpt-4o）
+	// 摸到别的模型上去，「关掉」就不再是这个名字的意思了。
+	//
+	// 判的是「这一发实际要用的那个档」，且只判它：maxOn 时键是 base+"-max"。所以关掉
+	// 大窗口档不会连累普通档，关掉普通档也不会连累大窗口档，而 max_context:true 绕不过
+	// -max 那个开关（两种写法落在同一档）。
+	if h.modelDisabled(modelSwitchKey(base, maxOn)) {
+		// 报错带客户端能认的名字：Max 档撞了开关就写 <模型>-max，别只回普通档的名字，
+		// 否则用户看着「我明明没关 glm-5.3-flash」无从下手。
+		return "", fmt.Errorf("model %q is disabled", disabledName(base, maxOn))
+	}
+	// 面板配的映射表优先：用户显式写了「这个客户端名字发给谁」，比内置别名表更该听。
+	if target, ok := h.modelSettings().aliases[strings.ToLower(base)]; ok {
+		return h.pickModel(target, model, maxOn)
+	}
 	if canon, ok := h.resolveKnownModel(base); ok {
-		return canon, nil
+		return h.pickModel(canon, model, maxOn)
 	}
 	// 宽松匹配：下划线 → 横线，大小写不敏感（deepseek_v4_pro → DeepSeek-V4-Pro）
 	norm := normalizeModelName(base)
 	if canon, ok := h.resolveKnownModel(norm); ok {
-		return canon, nil
+		return h.pickModel(canon, model, maxOn)
 	}
 	// 上游表里没有：查客户端别名（claude-* / gpt-4o …），照社区实现的别名表做法。
 	if alias, ok := aliasModel(realm, norm); ok {
-		return alias, nil
+		return h.pickModel(alias, model, maxOn)
 	}
 	return "", fmt.Errorf("unknown model %q", model)
 }
@@ -299,8 +330,10 @@ func normalizeModelName(s string) string {
 // 列表 id 带 realm 前缀（见 modelList），剥掉前缀再比：客户端带不带前缀都认。
 // 客户端抄的是网页端显示名（GPT-5.4 / MiniMax-M2.7 / GLM-5.2），大小写跟表里不一样；
 // 出站必须用表里的规范名，否则上游回 4001。
+// 注意这里遍历的是**全量目录**（modelEntries），不是 /v1/models 那份过滤后的视图：
+// 用过滤后的表会让「被关掉的模型」解析失败，然后顺着别名兜到别的模型上去。
 func (h *Handler) resolveKnownModel(model string) (string, bool) {
-	for _, m := range h.modelList() {
+	for _, m := range h.modelEntries() {
 		id, _ := m["id"].(string)
 		if _, bare := resolveModel(id); strings.EqualFold(bare, model) {
 			return bare, true
@@ -384,7 +417,56 @@ func applyRate(entry map[string]any, rate *float64) {
 	}
 }
 
+// modelList /v1/models 下发的模型表：目录里被面板关掉的条目不出现在这里。
+// 客户端问「有哪些模型」就是在问「我还能调哪些」，列出来的必须都能调。
 func (h *Handler) modelList() []map[string]any {
+	all := h.modelEntries()
+	out := make([]map[string]any, 0, len(all))
+	for _, e := range all {
+		if h.modelDisabled(modelKey(e["id"])) {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// ModelCatalog 面板模型页要的目录：**全量**，关掉的也留着（否则关了之后就再也打不开），
+// 被关掉的条目带 disabled:true，面板据此渲染开关状态。
+func (h *Handler) ModelCatalog() []map[string]any {
+	all := h.modelEntries()
+	for _, e := range all {
+		if h.modelDisabled(modelKey(e["id"])) {
+			e["disabled"] = true
+		}
+	}
+	return all
+}
+
+// modelBareName 由公开 id 反推裸名：去掉 realm 前缀与 Max 后缀。
+// 这个口径用于**别名与计费**（同一模型的两个窗口档共用一份映射与倍率），
+// 不用于开关——开关按 modelKey 记，Max 档是独立一条。
+func modelBareName(id any) string {
+	s, _ := id.(string)
+	_, bare := resolveModel(s)
+	return strings.TrimSuffix(bare, maxSuffix)
+}
+
+// modelKey 模型开关的键：去掉 realm 前缀、**保留** -max 后缀，小写。
+//
+// 与 modelBareName 的差别只在 Max 档：cn:glm-5.2 与 cn:glm-5.2-max 是两个可独立
+// 开关的条目（关掉大窗口档不影响普通档，反之亦然）。保留后缀不会把真名的 -max 混
+// 进来——Qwen3.8-Max 在上游 ID 里就叫 qwen3.8-max，它的 Max 档是 qwen3.8-max-max，
+// 两个键天然不同。
+func modelKey(id any) string {
+	s, _ := id.(string)
+	_, bare := resolveModel(s)
+	return strings.ToLower(strings.TrimSpace(bare))
+}
+
+// modelEntries 未过滤的模型目录（动态优先，失败退回静态快照）。
+// 返回的是可安全改写的新切片：静态快照是包级变量，调用方（Catalog）会往条目里写 disabled。
+func (h *Handler) modelEntries() []map[string]any {
 	if infos := h.fetchDynamicModels(); len(infos) > 0 {
 		out := make([]map[string]any, 0, len(infos))
 		for _, mi := range infos {
@@ -467,7 +549,15 @@ func (h *Handler) modelList() []map[string]any {
 		}
 		return out
 	}
-	return staticModels
+	out := make([]map[string]any, 0, len(staticModels))
+	for _, m := range staticModels {
+		cp := make(map[string]any, len(m)+1)
+		for k, v := range m {
+			cp[k] = v
+		}
+		out = append(out, cp)
+	}
+	return out
 }
 
 // fetchDynamicModels 拉模型列表（get_detail_param），缓存 1h。
@@ -832,7 +922,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	configName, err := h.mapModel(bareModel, realm)
+	configName, err := h.mapModel(bareModel, realm, maxOn)
 	if err != nil {
 		setTraceModel()
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -1075,13 +1165,13 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 	attemptStart := time.Now()
 	rc, status, respBody, terr := h.cfg.Upstream.ChatStream(acct, body)
 	if terr != nil {
-		h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+		h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr, nil)
 		h.cfg.Pool.NoteError(acct.UID)
 		return false, terr
 	}
 	if status >= 400 {
 		kind := upstream.Classify(status, string(respBody))
-		h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+		h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr, nil)
 		h.noteFailure(acct.UID, peek.Model, kind)
 		return false, &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
 	}
@@ -1108,7 +1198,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		// 换号重试比把空回复当成功更合适（照 Trae2api-cn 的「首事件前空响应可重试」）。
 		// 注意不能算 NoteError：空转不是账号故障，罚它会白白把好号熔断掉。
 		if errors.Is(serr, upstream.ErrEmptyStream) {
-			h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+			h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr, nil)
 			return false, serr
 		}
 		// 首包门（照 agent2api forward.rs 的 prefetch_head）：流内错误落在第一帧、
@@ -1117,7 +1207,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		if serr != nil {
 			var se *upstream.SOLOStreamError
 			if errors.As(serr, &se) {
-				h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+				h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr, nil)
 				return false, serr
 			}
 		}
@@ -1128,7 +1218,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		// 一个说得清的结果（finish_reason=length），不会停在半截。
 		if serr != nil {
 			if c, ok := w.(interface{ committed() bool }); ok && !c.committed() {
-				h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+				h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr, nil)
 				return false, serr
 			}
 		}
@@ -1136,7 +1226,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		// 与回调有没有触发过。不看回调会把 1005 记成成功；反过来拿「有没有 token_usage」
 		// 当判据又会把「正文完整但没给 usage」的回复记成失败并解绑会话粘性。
 		ok := serr == nil && !streamErr
-		h.noteUsage(acct.UID, peek.Model, attemptStart, ok, usg, tr)
+		h.noteUsage(acct.UID, peek.Model, attemptStart, ok, usg, tr, h.localPrefixHit(acct.UID, sessKey, body, usg))
 		if ok {
 			h.bindSession(sessKey, acct.UID)
 		} else if sessKey != "" && h.cfg.Session != nil {
@@ -1158,16 +1248,16 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		var se *upstream.SOLOStreamError
 		if errors.As(err, &se) {
 			// 流内错误与 HTTP 级错误走同一张分类表（noteFailure），避免两处口径漂移。
-			h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+			h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr, nil)
 			h.noteFailure(acct.UID, peek.Model, se.Kind())
 			return false, err
 		}
 		if errors.Is(err, upstream.ErrEmptyStream) {
 			// 同上：空转可换号重试，但不算账号故障（不 NoteError）。
-			h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+			h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr, nil)
 			return false, err
 		}
-		h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+		h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr, nil)
 		writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", err.Error())
 		return true, err
 	}
@@ -1175,7 +1265,8 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 	if tr != nil {
 		tr.ToolCalls = toolCallCount(resp)
 	}
-	h.noteUsage(acct.UID, peek.Model, attemptStart, true, usageOf(resp), tr)
+	usg := usageOf(resp)
+	h.noteUsage(acct.UID, peek.Model, attemptStart, true, usg, tr, h.localPrefixHit(acct.UID, sessKey, body, usg))
 	h.bindSession(sessKey, acct.UID)
 	// 上游聚合响应里 model 恒为空串（SOLO 不透传）；OpenAI 规范要求回显客户端要的
 	// 模型名，部分 SDK 会拿它做校验/路由，空着会踩坑。
@@ -1247,7 +1338,7 @@ func (h *Handler) handleStreamError(uid, model string, se *upstream.SOLOStreamEr
 // 但「刷新 token 失败」不记：那不是一次对话调用，记进去只会让用量虚高。
 // ok 以「上游是否给了 usage」为准：流内 error 事件（如 1005）响应体正常写完、
 // 函数返回 nil，只有 token_usage 才证明这次真的产出了回复。
-func (h *Handler) noteUsage(uid, model string, started time.Time, ok bool, upstreamUsage map[string]any, tr *reqTrace) {
+func (h *Handler) noteUsage(uid, model string, started time.Time, ok bool, upstreamUsage map[string]any, tr *reqTrace, local *localHit) {
 	// 延迟下界 1ms：本地极快响应算 TPS 时不能除以 0。
 	latencyMs := time.Since(started).Milliseconds()
 	if latencyMs < 1 {
@@ -1271,9 +1362,24 @@ func (h *Handler) noteUsage(uid, model string, started time.Time, ok bool, upstr
 	if ch, has := numField(upstreamUsage, "cache_read_input_tokens"); has {
 		d.CacheHitTokens, d.HasCacheHit = ch, true
 	}
-	// 请求记录（面板「运行日志」页的请求表）与用量台账吃同一个 Delta：token/积分/缓存命中
-	// 在这里一次性带上，避免两处各算一遍再对不上。失败尝试同样带 token（上游有时在错误
-	// 响应里也回了 usage），积分则由单价估算——和台账的「积分≈」是同一套口径。
+	// 缓存写入：同一个帧里用 cache_creation_input_tokens 报写入量，和命中量成对出现。
+	// 两者长期都是 0 说明这条通道根本没启用前缀缓存（上游每次请求新建 session，
+	// prompt_cache_pool_record 恒为 null），那是上游真实状态，不是本仓读错字段。
+	if cw, has := numField(upstreamUsage, "cache_creation_input_tokens"); has {
+		d.CacheWriteTokens, d.HasCacheWrite = cw, true
+	}
+	// 本地前缀命中（见 local_cache.go）：上游明文通道不报缓存字段，命中量在本机算。
+	// local 为 nil / has=false 时不写样本——「没有可比上一轮」不是「命中 0」。
+	if local != nil && local.has {
+		d.LocalHitTokens, d.HasLocalHit = local.tokens, true
+	}
+	// 模型倍率只用于把账号级真实积分分摊到模型/时段维度（见 usage/credit.go）。
+	if rate, has := h.modelRate(model); has {
+		d.Rate, d.HasRate = rate, true
+	}
+	// 请求记录（面板「运行日志」页的请求表）与用量台账吃同一个 Delta：token/缓存命中在
+	// 这里一次性带上，避免两处各算一遍再对不上。失败尝试同样带 token（上游有时在错误
+	// 响应里也回了 usage）。积分不在这里算：它只有账号级真值（额度差值），请求行不带。
 	//
 	// 先喂请求记录、再写台账：台账 recorder 为 nil（未接用量）时请求记录仍要有 token，
 	// 否则这两件事被隐式绑在一起——「没用量台账」会顺带让运行日志的请求行也变成 tok=-。
@@ -1307,6 +1413,42 @@ func toolCallCount(resp map[string]any) int {
 func usageOf(resp map[string]any) map[string]any {
 	m, _ := resp["usage"].(map[string]any)
 	return m
+}
+
+// modelRate 上游给该模型的计费倍率（credit_rate）。模型未收录或上游没给倍率时返回
+// false——积分分摊会把该模型按 1 参与，不臆造倍率。
+func (h *Handler) modelRate(model string) (float64, bool) {
+	bare := modelBareName(model)
+	if bare == "" {
+		return 0, false
+	}
+	for _, e := range h.modelEntries() {
+		id, _ := e["id"].(string)
+		if id == "" || modelBareName(id) != bare {
+			continue
+		}
+		if v, ok := floatField(e["credit_rate"]); ok && v > 0 {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+// floatField 读 map 里的浮点字段：JSON 出来是 float64，测试夹具可能是 int。
+func floatField(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case json.Number:
+		if f, err := x.Float64(); err == nil {
+			return f, true
+		}
+	}
+	return 0, false
 }
 
 // numField 读 usage 里的整数字段：JSON 解出来是 float64，探针/测试里可能是 int。

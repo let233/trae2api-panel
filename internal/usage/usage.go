@@ -60,6 +60,20 @@ type bucket struct {
 	// 上游没给 cache 字段时不能拿 0 当 0% 命中（见 Agg.CacheSamples）。
 	CH  int64 `json:"ch,omitempty"`
 	CHN int64 `json:"chn,omitempty"`
+	// CW/CWN：缓存**写入** token 与「报了写入字段的样本数」。上游 SOLO 用
+	// cache_creation_input_tokens 报写入量，与命中量成对出现；分开存才说得清
+	// 「命中 0 但确实报了缓存字段」——那正是本通道的常态（见 credit.go 头注释）。
+	CW  int64 `json:"cw,omitempty"`
+	CWN int64 `json:"cwn,omitempty"`
+	// LH/LHN：**本地估算**的前缀命中 token 与样本数（同账号同会话上一轮已发过、本轮
+	// 原样重发的 messages 前缀，算法见 server/local_cache.go）。上游 SOLO 明文通道不报
+	// 缓存字段，CH/CHN 因此长期是 0；面板上有数的命中率来自这一列。与 CH 分开存，
+	// 展示层才能标注「本地估算」，不冒充上游实测。
+	LH  int64 `json:"lh,omitempty"`
+	LHN int64 `json:"lhn,omitempty"`
+	// RATE 写入该模型时上游给的计费倍率（credit_rate）。积分分摊按 RATE×token 加权：
+	// 同一份 token 在不同模型上扣的积分不同，按 token 平摊会把比例摊反。0 = 上游没给。
+	RATE float64 `json:"r,omitempty"`
 	// OKAt 本片最后一次成功的时间（Unix 秒，0 = 本片没成功过）。面板「最近成功」列的
 	// 依据：只有时间戳能回答"这个号最后一次干活是什么时候"，累计数答不了。
 	OKAt int64 `json:"k,omitempty"`
@@ -70,13 +84,24 @@ type file struct {
 	Version int      `json:"version"`
 	Saved   string   `json:"saved"`
 	Buckets []bucket `json:"buckets"`
+	// Credits 账号额度采样，真实积分的唯一来源（见 credit.go）。version 1 的文件没有。
+	Credits []creditSample `json:"credits,omitempty"`
 }
+
+// fileVersion 落盘格式版本：
+//
+//	2 起带 Credits 采样数组；
+//	3 起积分采样只记**上游小数已用量**。此前版本记的是 Total-Remain 的整数差，
+//	  一条小请求只扣 0.0003 分，会被截成 0；把这种 0 当基线会把后续窗口差值整体抬高，
+//	  所以读到 <3 的台账直接丢弃采样、从带小数的那一次重新开始（宁短一段也不虚报）。
+const fileVersion = 3
 
 // Recorder 并发安全的用量记录器。
 type Recorder struct {
 	mu      sync.Mutex
 	path    string
-	buckets map[string]*bucket // key: scope|uid|model
+	buckets map[string]*bucket        // key: scope|uid|model
+	credits map[string][]creditSample // uid -> 账号已用积分采样（时间升序）
 	dirty   bool
 	started time.Time
 
@@ -90,6 +115,7 @@ func New(path string) *Recorder {
 	r := &Recorder{
 		path:    path,
 		buckets: make(map[string]*bucket),
+		credits: make(map[string][]creditSample),
 		started: time.Now(),
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
@@ -151,6 +177,21 @@ type Delta struct {
 	// 命中率 = 命中 / prompt；HasCacheHit=false 表示这次上游没报，不能当成 0% 命中。
 	CacheHitTokens int64
 	HasCacheHit    bool
+	// CacheWriteTokens：上游缓存**写入**量（cache_creation_input_tokens）。与命中量一样，
+	// HasCacheWrite=false 表示这次没报，不是 0。
+	CacheWriteTokens int64
+	HasCacheWrite    bool
+	// LocalHitTokens：本网关**本地估算**的前缀命中 token——同一账号、同一会话上一轮
+	// 已经发过、本轮原样重发的那段 messages（算法见 server/local_cache.go）。上游 SOLO
+	// 明文通道从不报缓存字段（跨版本/跨模型/跨指纹实测恒 0），这一列才是面板上有数的
+	// 来源。HasLocalHit=false 表示本次没有可比上一轮（新会话 / 无会话键 / 上游没报
+	// prompt token），那是「无样本」，不是 0% 命中。
+	LocalHitTokens int64
+	HasLocalHit    bool
+	// Rate：这家的上游计费倍率（credit_rate），只用于积分分摊权重；HasRate=false 时
+	// 该桶按 1 参与分摊。
+	Rate    float64
+	HasRate bool
 }
 
 // Add 记录一次请求尝试。
@@ -205,6 +246,18 @@ func (r *Recorder) Add(now time.Time, uid, model string, d Delta, ok bool) {
 		b.CH += d.CacheHitTokens
 		b.CHN++
 	}
+	if d.HasCacheWrite {
+		b.CW += d.CacheWriteTokens
+		b.CWN++
+	}
+	// 倍率是模型属性：后写入的覆盖前面的（上游改了倍率，以最近一次为准）。
+	if d.HasRate && d.Rate > 0 {
+		b.RATE = d.Rate
+	}
+	if d.HasLocalHit {
+		b.LH += d.LocalHitTokens
+		b.LHN++
+	}
 	r.dirty = true
 }
 
@@ -251,6 +304,13 @@ func (r *Recorder) Rollup(now time.Time) {
 			dst.TT += src.TT
 			dst.CH += src.CH
 			dst.CHN += src.CHN
+			dst.CW += src.CW
+			dst.CWN += src.CWN
+			dst.LH += src.LH
+			dst.LHN += src.LHN
+			if dst.RATE == 0 {
+				dst.RATE = src.RATE
+			}
 			dst.LatMs += src.LatMs
 			dst.LatN += src.LatN
 			dst.TPS += src.TPS
@@ -292,7 +352,21 @@ func (r *Recorder) load() error {
 		b := f.Buckets[i]
 		r.buckets[b.Scope+"|"+b.UID+"|"+b.Model] = &b
 	}
-	log.Printf("[usage] 已恢复 %d 个用量桶（%s）", len(r.buckets), r.path)
+	if f.Version < 3 {
+		// 老版本采样是整数口径（见 fileVersion 注释），不能当基线，丢弃重来。
+		f.Credits = nil
+	}
+	for _, s := range f.Credits {
+		if s.UID == "" {
+			continue
+		}
+		r.credits[s.UID] = append(r.credits[s.UID], s)
+	}
+	for uid := range r.credits {
+		list := r.credits[uid]
+		sort.SliceStable(list, func(i, j int) bool { return list[i].T < list[j].T })
+	}
+	log.Printf("[usage] 已恢复 %d 个用量桶、%d 条积分采样（%s）", len(r.buckets), r.CreditSamples(), r.path)
 	return nil
 }
 
@@ -308,12 +382,23 @@ func (r *Recorder) SetPath(path string) error {
 	defer r.mu.Unlock()
 	r.path = path
 	r.buckets = make(map[string]*bucket)
+	r.credits = make(map[string][]creditSample)
 	r.dirty = false
 	if err := r.load(); err != nil {
 		log.Printf("[usage] 新台账 %s 读取失败（已备份坏文件，从零开始）: %v", path, err)
 	}
 	log.Printf("[usage] 台账文件已热切换为 %s（%d 个桶）", path, len(r.buckets))
 	return nil
+}
+
+// sortedUIDs 采样表的 uid 有序列表（落盘按 uid 排列，文件内容稳定）。
+func sortedUIDs(credits map[string][]creditSample) []string {
+	uids := make([]string, 0, len(credits))
+	for uid := range credits {
+		uids = append(uids, uid)
+	}
+	sort.Strings(uids)
+	return uids
 }
 
 // flush 把内存快照落盘（force=false 时只在有变更时写）。
@@ -334,9 +419,13 @@ func (r *Recorder) flush(force bool) {
 	if !r.dirty && !force {
 		return
 	}
-	snap := file{Version: 1, Saved: time.Now().Format(time.RFC3339), Buckets: make([]bucket, 0, len(r.buckets))}
+	snap := file{Version: fileVersion, Saved: time.Now().Format(time.RFC3339), Buckets: make([]bucket, 0, len(r.buckets))}
 	for _, b := range r.buckets {
 		snap.Buckets = append(snap.Buckets, *b)
+	}
+	// 积分采样按 uid 排序落盘：文件内容稳定，diff/排查时不会每次抖动。
+	for _, uid := range sortedUIDs(r.credits) {
+		snap.Credits = append(snap.Credits, r.credits[uid]...)
 	}
 
 	raw, err := json.Marshal(snap)
@@ -380,10 +469,24 @@ type Agg struct {
 	// 缺失的片把线断开——0% 命中与「上游没报」是两件事。omitempty 让老桶不带这两个键。
 	CacheHitTokens int64 `json:"cache_hit_tokens,omitempty"`
 	CacheSamples   int64 `json:"cache_samples,omitempty"`
-	// Credits 按官方计费公式**推算**的积分消耗（见 pricing.go）。不是上游回报值：
-	// 上游 token_usage 帧里没有积分字段。模型未收录时这份估算不含它，展示层要带「≈」。
-	// 口径 = 本聚合里所有能算出价的桶之和（未收录模型的桶不参与，不拿错单价凑数）。
-	Credits float64 `json:"credits,omitempty"`
+	// CacheWriteTokens/CacheWriteSamples 缓存**写入**量与样本数（上游
+	// cache_creation_input_tokens）。和命中量成对看：写入一直是 0、命中一直是 0，
+	// 说明这条通道根本没启用前缀缓存，而不是我们读错字段。
+	CacheWriteTokens  int64 `json:"cache_write_tokens,omitempty"`
+	CacheWriteSamples int64 `json:"cache_write_samples,omitempty"`
+	// CacheLocalTokens/CacheLocalSamples：**本地估算**的前缀命中量与样本数。上游明文
+	// 通道不报缓存字段（实测恒 0），面板上的命中率实际来自这里；单独成列是为了在展示
+	// 层标明口径是「本地估算（同会话前缀复用）」，不与上游实测混成一个数。
+	CacheLocalTokens  int64 `json:"cache_local_tokens,omitempty"`
+	CacheLocalSamples int64 `json:"cache_local_samples,omitempty"`
+	// Credits 积分消耗。**不是单价估算**：上游流里没有积分字段，也没有单请求账单，
+	// 唯一真值是账号额度（见 credit.go）。所以口径分两种，由下面两个标记区分：
+	//   CreditsMeasured  = 账号维度/总计：窗口内该账号额度差值，真值。
+	//   CreditsAllocated = 模型/时段维度：把上面的真值按 credit_rate×token 权重分摊。
+	// 两者都为 false = 还没有额度采样，展示层显示「—」，不填 0。
+	Credits          float64 `json:"credits,omitempty"`
+	CreditsMeasured  bool    `json:"credits_measured,omitempty"`
+	CreditsAllocated bool    `json:"credits_allocated,omitempty"`
 }
 
 // aggAcc 是聚合过程中的累加器：Agg 只放已算好的结果，均值需要样本数才能
@@ -394,6 +497,9 @@ type aggAcc struct {
 	latSamples int64
 	tpsSum     float64
 	tpsSamples int64
+	// weight 积分分摊权重 = Σ credit_rate × (prompt + completion)。只在算分摊比例时用，
+	// 不进 Agg（没有独立含义，露出到面板只会被误读成一个指标）。
+	weight float64
 }
 
 func (g *aggAcc) add(b *bucket) {
@@ -404,11 +510,13 @@ func (g *aggAcc) add(b *bucket) {
 	g.TotalTokens += b.TT
 	g.CacheHitTokens += b.CH
 	g.CacheSamples += b.CHN
-	// 积分按**桶**推算再累加：桶知道 model，聚合行（按账号/按小时/总计）不知道。
-	// 放在这个唯一入口上，所有维度一次性都有值，也不用在展示层重算。
-	if c, ok := EstimateCredit(b.Model, b.PT, b.CT, b.CH); ok {
-		g.Credits += c
-	}
+	g.CacheWriteTokens += b.CW
+	g.CacheWriteSamples += b.CWN
+	g.CacheLocalTokens += b.LH
+	g.CacheLocalSamples += b.LHN
+	// 只累积分摊权重，不在这里算积分：真实积分来自账号额度采样（见 Snapshot），
+	// 桶这一层没有真值可加。
+	g.weight += modelRate(b.RATE) * float64(b.PT+b.CT)
 	g.latSum += b.LatMs
 	g.latSamples += b.LatN
 	g.tpsSum += b.TPS
@@ -501,6 +609,12 @@ func (r *Recorder) Snapshot(hours int, nicks map[string]string) Snapshot {
 	// 即时间序（"d:" 恒早于 "h:"——日桶只来自 90 天前的小时折叠）。
 	since := ""
 	matched := 0
+	// 时间片解析缓存：桶按 (scope, 账号, 模型) 三维建 key，同一个 scope 下往往有
+	// 几十上百个桶。每个桶都 time.ParseInLocation 一次纯属重复劳动（面板每 5s 拉一次
+	// 快照，桶上万时解析本身就是一次明显的 CPU 开销）。同一次快照内按 scope 记忆，
+	// 脏 scope 单独记「解析失败」，与逐桶解析的结果完全一致。
+	scopeTS := make(map[string]time.Time, 64)
+	scopeBad := make(map[string]bool, 8)
 	for i := range bs {
 		b := &bs[i]
 		// 全历史口径先累加，再做窗口过滤：窗口内的 continue 不能把累计数一起丢掉。
@@ -517,15 +631,25 @@ func (r *Recorder) Snapshot(hours int, nicks map[string]string) Snapshot {
 			since = b.Scope
 		}
 		if windowed {
-			var ts time.Time
-			var err error
-			if strings.HasPrefix(b.Scope, "h:") {
-				ts, err = time.ParseInLocation(hourLayout, strings.TrimPrefix(b.Scope, "h:"), time.Local)
-			} else {
-				ts, err = time.ParseInLocation(dayLayout, strings.TrimPrefix(b.Scope, "d:"), time.Local)
+			ts, ok := scopeTS[b.Scope]
+			if !ok {
+				if scopeBad[b.Scope] {
+					continue
+				}
+				var err error
+				if strings.HasPrefix(b.Scope, "h:") {
+					ts, err = time.ParseInLocation(hourLayout, strings.TrimPrefix(b.Scope, "h:"), time.Local)
+				} else {
+					ts, err = time.ParseInLocation(dayLayout, strings.TrimPrefix(b.Scope, "d:"), time.Local)
+				}
+				// 解析失败的脏桶不进窗口聚合（也不该出现在任何口径里）。
+				if err != nil {
+					scopeBad[b.Scope] = true
+					continue
+				}
+				scopeTS[b.Scope] = ts
 			}
-			// 解析失败的脏桶不进窗口聚合（也不该出现在任何口径里）。
-			if err != nil || ts.Before(hourFrom) {
+			if ts.Before(hourFrom) {
 				continue
 			}
 		}
@@ -554,6 +678,53 @@ func (r *Recorder) Snapshot(hours int, nicks map[string]string) Snapshot {
 				daySeries[scope] = &aggAcc{}
 			}
 			daySeries[scope].add(b)
+		}
+	}
+
+	// ---- 积分：账号额度差值（真值）+ 按倍率加权的分摊 ----
+	// 窗口模式用窗口下界做起点；「全部历史」用零值，即以台账第一条采样为基线。
+	creditFrom := time.Time{}
+	if windowed {
+		creditFrom = hourFrom
+	}
+	measured := r.creditWindow(creditFrom, time.Now())
+	var realTotal float64
+	for _, v := range measured {
+		realTotal += v
+	}
+	if len(measured) > 0 {
+		total.Credits = round4(realTotal)
+		total.CreditsMeasured = true
+		groups := make([]*aggAcc, 0, len(acctAgg)+len(modelAgg)+len(hourSeries)+len(daySeries))
+		for _, g := range acctAgg {
+			groups = append(groups, g)
+		}
+		for _, g := range modelAgg {
+			groups = append(groups, g)
+		}
+		for _, g := range hourSeries {
+			groups = append(groups, g)
+		}
+		for _, g := range daySeries {
+			groups = append(groups, g)
+		}
+		// 分摊基数只算**本网关有流量**的账号：账号额度是账号级真值，同一个号可能在别处
+		// 的客户端里也在烧（实测过：6 分钟内网关只发了几次请求，却有 5 个号的 used 在涨），
+		// 把那部分摊到我们的模型行上会让「模型积分」凭空变大。总计照样是全账号真值。
+		var trafficTotal float64
+		for uid, v := range measured {
+			if g := acctAgg[uid]; g != nil && g.weight > 0 {
+				trafficTotal += v
+			}
+		}
+		allocateCredits(groups, total.weight, trafficTotal)
+		// 账号维度有真值，就用真值覆盖分摊值——这个维度不该给近似。
+		for uid, v := range measured {
+			if g := acctAgg[uid]; g != nil {
+				g.Credits = round4(v)
+				g.CreditsMeasured = true
+				g.CreditsAllocated = false
+			}
 		}
 	}
 

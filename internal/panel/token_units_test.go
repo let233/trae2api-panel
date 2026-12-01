@@ -29,6 +29,10 @@ let usageHours = '72';
 		extractJSFunc(t, src, "fmtNum") + "\n" +
 		extractJSFunc(t, src, "fmtMs") + "\n" +
 		extractJSFunc(t, src, "fmtRate") + "\n" +
+		extractJSFunc(t, src, "cacheTotals") + "\n" +
+		extractJSFunc(t, src, "cacheState") + "\n" +
+		extractJSFunc(t, src, "cacheMissTip") + "\n" +
+		extractJSFunc(t, src, "cacheSourceNote") + "\n" +
 		extractJSFunc(t, src, "fmtHit") + "\n" +
 		extractJSFunc(t, src, "fmtCredits") + "\n" +
 		extractJSFunc(t, src, "usMixBar") + "\n" +

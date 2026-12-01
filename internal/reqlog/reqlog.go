@@ -83,6 +83,10 @@ type Event struct {
 	// 上游未回该维度时两者皆零值省略；hit=0 + miss>0 即整段未命中。
 	CacheHitTokens  int64 `json:"cache_hit_tokens,omitempty"`
 	CacheMissTokens int64 `json:"cache_miss_tokens,omitempty"`
+	// CacheLocalTokens 上面 CacheHitTokens 里由**本地估算**贡献的部分（同账号同会话
+	// 上一轮已发过、本轮重发的前缀，见 server/local_cache.go）。上游明文通道不报缓存
+	// 字段，所以线上这个值基本等于 CacheHitTokens；面板据它标注「本地估算」。
+	CacheLocalTokens int64 `json:"cache_local_tokens,omitempty"`
 	// ToolsDeclared / ToolCalls 工具面观测量：客户端声明的工具数、实际发生的工具调用数。
 	// 声明 >0 而调用 ==0 的完成轮在归档里与正常收尾逐字节相同，只能翻原始 SSE 逐帧数。
 	ToolsDeclared int    `json:"tools_declared,omitempty"`

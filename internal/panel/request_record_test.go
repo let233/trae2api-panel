@@ -12,7 +12,8 @@ import (
 //   - 筛选是空格分词的 AND（多关键词反过来当 OR 会把不匹配的请求显示出来）；
 //   - token 只认 total，缺 total 才回落 prompt+completion；两者都没有必须回「—」
 //     而不是 0（0 与「上游没报」是两件事）；
-//   - 积分只在 credit_known 时显示，未收录单价的模型不能编一个数出来。
+//   - 缓存列只认上游上报的命中/未命中 token：两个都缺回「—」，命中 0 是真实值，不许
+//     拿 0% 冒充「没观测到」（本通道前缀缓存实测恒 0，见 usDimHead 的 tooltip）。
 func TestRequestRecordPure(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -27,9 +28,14 @@ func TestRequestRecordPure(t *testing.T) {
 const assert = require('assert');
 ` + extractJSFunc(t, src, "fmtTok") + "\n" +
 		extractJSFunc(t, src, "trimFixed") + "\n" +
+		extractJSFunc(t, src, "reqSearchText") + "\n" +
 		extractJSFunc(t, src, "reqMatch") + "\n" +
 		extractJSFunc(t, src, "reqTokenCell") + "\n" +
-		extractJSFunc(t, src, "reqCreditCell") + `
+		extractJSFunc(t, src, "cacheRateText") + "\n" +
+		extractJSFunc(t, src, "fmtNum") + "\n" +
+		extractJSFunc(t, src, "reqCacheCell") + `
+const esc = s => String(s == null ? '' : s);
+const strip = s => s.replace(/<[^>]+>/g, '');
 const e = { client_ip: '1.1.1.1', user_agent: 'curl/8.4.0', model: 'cn:glm-5.2', account: 'u1(xxxxxxxx)', request_id: 'req-abcdef', outcome: 'success' };
 // 空条件全通过
 assert.ok(reqMatch(e, {}), '空条件必须全通过');
@@ -53,11 +59,16 @@ assert.strictEqual(reqTokenCell({ total_tokens: 1200 }), '1.2k');
 assert.strictEqual(reqTokenCell({ prompt_tokens: 900, completion_tokens: 100 }), '1.0k');
 assert.strictEqual(reqTokenCell({}), '—');
 assert.strictEqual(reqTokenCell(null), '—');
-// 积分单元格：只有 credit_known 才显示，且去掉多余的 0
-assert.ok(/muted/.test(reqCreditCell({ credit: 1.5, credit_known: false })), '未记录积分应显示占位');
-assert.strictEqual(reqCreditCell({ credit: 1.5, credit_known: true }), '1.5');
-assert.strictEqual(reqCreditCell({ credit: 2, credit_known: true }), '2');
-assert.ok(/muted/.test(reqCreditCell({})), '无积分字段应显示占位');
+// 缓存列：只在上游报过 token 时给数，缺字段显示占位而不是 0%
+assert.ok(/muted/.test(reqCacheCell({})), '无缓存字段应显示占位');
+assert.ok(/muted/.test(reqCacheCell(null)), 'null 应显示占位');
+assert.ok(/muted/.test(reqCacheCell({ cache_hit_tokens: 0, cache_miss_tokens: 0 })), '两个 0 也是没观测到');
+assert.strictEqual(strip(reqCacheCell({ cache_hit_tokens: 0, cache_miss_tokens: 1663 })), '0%', '命中 0 是真实值，要显示 0%');
+assert.strictEqual(strip(reqCacheCell({ cache_hit_tokens: 500, cache_miss_tokens: 500 })), '50%');
+assert.strictEqual(strip(reqCacheCell({ cache_hit_tokens: 1, cache_miss_tokens: 0 })), '100%');
+assert.strictEqual(strip(reqCacheCell({ cache_hit_tokens: 1000, cache_miss_tokens: 2000 })), '33.3%');
+assert.ok(/命中/.test(reqCacheCell({ cache_hit_tokens: 1, cache_miss_tokens: 1 })), '悬停要写清命中/未命中 token');
+assert.strictEqual(cacheRateText(0, 0), '—');
 `
 	out, err := exec.Command(node, "-e", driver).CombinedOutput()
 	if err != nil {

@@ -151,6 +151,21 @@ func main() {
 	rec := usage.New(usagePath)
 	rec.Start()
 	defer rec.Stop()
+	// 真实积分采样：上游把积分记在**账号**上、不记在请求上（见 internal/usage/credit.go），
+	// 每次额度查询是唯一能拿到「已用积分」的时机，所以挂在池子的额度写入上——调度器的
+	// 定时刷新与面板「刷新额度」两条路径都会走到这里，不用各接一遍。
+	p.SetBalanceHook(func(uid string, b pool.Balance) {
+		// 优先上游的小数已用量（b.Used）：Total-Remain 只有整数分辨率，0.0003 分会被
+		// 截成 0，采样恒等 0 就永远算不出真实积分。只有上游没给小数时才回退整数差值。
+		used, unit := b.Used, "credit"
+		if used <= 0 {
+			used = float64(b.Total - b.Remain)
+		}
+		if b.Unit == "usd" {
+			used, unit = b.UsedUSD, "usd"
+		}
+		rec.SampleCredit(uid, used, unit, time.Now())
+	})
 	log.Printf("[usage] 用量台账 %s（%s）", usagePath, rec.Describe())
 
 	// 请求记录：内存指标 + 可选 JSONL 归档（面板「运行日志」页的请求记录）。
@@ -206,6 +221,7 @@ func main() {
 		RequestLog:        rlog,
 		RequestClientInfo: cfg.Logging.RequestClientInfo,
 	})
+	h.ApplyModelSettings(serverModelSettings(panelModelSettings(cfg)))
 
 	// 监听做成热项：显式 net.Listen 而不是 ListenAndServe，改配置时换一条监听、
 	// 在途连接不受影响，不用重启进程。serveOn 在 SaveConfig 里也会用到。
@@ -247,6 +263,38 @@ func main() {
 		Version:   appVersion,
 		Logs:      logs,
 		Models:    h.Models,
+		// 模型页要的是**全量**目录（含已关闭项）：沿用 /v1/models 那份过滤表的话，
+		// 关掉的模型会从面板里消失，那个开关就再也点不回来了。
+		ModelCatalog:  h.ModelCatalog,
+		ModelSettings: func() panel.ModelSettings { return panelModelSettings(cfg) },
+		// 保存模型开关/映射：和别的配置一样走 Clone → 改 → normalize → 落盘 → 生效，
+		// 中途任何一步失败都不动内存里的 cfg，面板下次读到的还是旧值。
+		SaveModelSettings: func(s panel.ModelSettings) ([]string, error) {
+			cfgMu.Lock()
+			defer cfgMu.Unlock()
+			next := cfg.Clone()
+			// make 而不是 append(nil, …)：没关任何模型时也要落成 []，别写成 null
+			// （老版本文件里就有 "disabled": null，面板和 normalize 虽然都吃得住，但看着像坏了）。
+			next.Models.Disabled = make([]string, 0, len(s.Disabled))
+			next.Models.Disabled = append(next.Models.Disabled, s.Disabled...)
+			next.Models.Aliases = map[string]string{}
+			for k, v := range s.Aliases {
+				next.Models.Aliases[k] = v
+			}
+			if err := next.normalize(); err != nil {
+				return nil, err
+			}
+			path := *cfgPath
+			if path == "" {
+				path = "config.json"
+			}
+			if err := SaveFile(path, next); err != nil {
+				return nil, err
+			}
+			*cfg = *next
+			h.ApplyModelSettings(serverModelSettings(panelModelSettings(next)))
+			return nil, nil
+		},
 		// 模型测速：打本进程自己的 /v1/chat/completions（走完整链路，不是直连上游）。
 		TestModel:  panelModelTest(cfg),
 		Usage:      rec,
@@ -285,6 +333,8 @@ func main() {
 				MaxFunction:  next.Upstream.MaxFunction,
 				APIKey:       next.APIKey,
 			})
+			// 整份配置文件保存时 models 段也可能被直接编辑，一并热生效。
+			h.ApplyModelSettings(serverModelSettings(panelModelSettings(next)))
 			pn.ApplyAPIKey(next.APIKey) // 面板自己也认新密钥，否则保存完就把自己挡在门外
 			applyUpstream(up, next)
 			sess.Apply(session.Config{
@@ -353,4 +403,28 @@ func main() {
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
 	log.Printf("bye")
+}
+
+// panelModelSettings 配置里的 models 段 → 面板契约。
+// panel 与 server 各有一份同形结构（两者互不 import），转换只放在这个装配层：
+// 任一侧都不该为了「传一个设置」去依赖另一侧。
+func panelModelSettings(c *Config) panel.ModelSettings {
+	// Disabled 用 make 而不是 append([]string(nil), …)：没关过任何模型时也回 []，
+	// 别让面板和客户端拿到 null（它们都要遍历这份列表）。
+	out := panel.ModelSettings{Disabled: make([]string, 0, len(c.Models.Disabled)), Aliases: map[string]string{}}
+	out.Disabled = append(out.Disabled, c.Models.Disabled...)
+	for k, v := range c.Models.Aliases {
+		out.Aliases[k] = v
+	}
+	return out
+}
+
+// serverModelSettings 面板提交的设置 → 网关契约。
+func serverModelSettings(s panel.ModelSettings) server.ModelSettings {
+	out := server.ModelSettings{Disabled: make([]string, 0, len(s.Disabled)), Aliases: map[string]string{}}
+	out.Disabled = append(out.Disabled, s.Disabled...)
+	for k, v := range s.Aliases {
+		out.Aliases[k] = v
+	}
+	return out
 }
