@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"time"
 )
 
@@ -87,6 +88,10 @@ func keep(path string, perm fs.FileMode) error {
 	return replace(Bak(path), prev, perm)
 }
 
+// renameFile 只是给测试留的缝：容器里把单个文件 bind mount 进去时，
+// rename 目标会返回 EBUSY（见 replace 的原地覆写分支），不注入就没法在单测里复现。
+var renameFile = os.Rename
+
 // replace 写临时文件 → fsync → rename。
 func replace(path string, b []byte, perm fs.FileMode) error {
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
@@ -114,11 +119,56 @@ func replace(path string, b []byte, perm fs.FileMode) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
+	if err := renameFile(tmp, path); err != nil {
+		if !renameBusy(err) {
+			return err
+		}
+		// Docker 里 /app/config.json 常常是单文件 bind mount：它和挂载点同 inode，
+		// rename 覆盖它返回 EBUSY（"device or resource busy"）。这类目标不可能原子替换，
+		// 只能原地覆写：先把临时文件里已经 fsync 过的内容截断写进去。
+		// 代价是这次写入不再原子（中途掉电可能留下半个文件），所以：
+		//   - WriteKeep 已经在覆写前把旧内容留成 .bak，Read 会回退到它；
+		//   - 打一条 WARN，说明这是 bind mount 逼出来的降级，不是正常路径。
+		log.Printf("WARN: safefile: cannot rename %s → %s (%v)，目标大概是单文件 bind mount，改为原地覆写（本次不原子）", filepath.Base(tmp), path, err)
+		if werr := writeInPlace(path, b, perm); werr != nil {
+			return fmt.Errorf("rename: %w; 原地覆写: %v", err, werr)
+		}
+		// 不要清 tmp：让 defer 把这份临时文件删掉（内容已经写进目标了）。
+		return nil
 	}
 	tmp = ""
 	return nil
+}
+
+// renameBusy 这些错误都说明「目标不能被换掉」，可以降级成原地覆写：
+// 单文件 bind mount（EBUSY）、跨设备（EXDEV，挂载点与临时目录不在同一个 fs）、
+// 以及部分网络/容器文件系统对 rename 的 EPERM/EACCES/ENOTSUP。
+func renameBusy(err error) bool {
+	return errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.EXDEV) ||
+		errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) ||
+		errors.Is(err, syscall.ENOTSUP)
+}
+
+// writeInPlace 截断覆写（rename 不可用时的退路）：写完 fsync 再关，尽量把
+// 「掉电留半截」的窗口压到最小。
+func writeInPlace(path string, b []byte, perm fs.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // describe 说清楚坏在哪，供日志和报错使用。

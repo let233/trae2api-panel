@@ -7,8 +7,62 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
+
+// rename 不可用（Docker 里 /app/config.json 这种单文件 bind mount 会返回 EBUSY）
+// 时要降级成原地覆写：内容更新、.bak 仍是上一份、不留临时文件。
+func TestWriteKeepFallsBackToInPlace(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.json")
+	write(t, p, []byte(`{"v":1}`))
+
+	// 之后所有 rename 都像单文件 bind mount 那样返回 EBUSY
+	old := renameFile
+	renameFile = func(src, dst string) error {
+		return &os.LinkError{Op: "rename", Old: src, New: dst, Err: syscall.EBUSY}
+	}
+	t.Cleanup(func() { renameFile = old })
+
+	if err := WriteKeep(p, []byte(`{"v":2}`), 0o600); err != nil {
+		t.Fatalf("WriteKeep: %v", err)
+	}
+	if got := strings.TrimSpace(string(read(t, p))); got != `{"v":2}` {
+		t.Fatalf("正文 = %s", got)
+	}
+	if got := strings.TrimSpace(string(read(t, Bak(p)))); got != `{"v":1}` {
+		t.Fatalf(".bak = %s", got)
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), ".config.json.") {
+			t.Fatalf("临时文件没清掉: %s", e.Name())
+		}
+	}
+}
+
+// rename 失败但不是 bind mount 那类错误（例如只读文件系统）不降级，要如实报错。
+func TestWriteReportsNonBusyRenameError(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	write(t, p, []byte(`{"v":1}`))
+
+	old := renameFile
+	renameFile = func(src, dst string) error {
+		return &os.LinkError{Op: "rename", Old: src, New: dst, Err: syscall.EROFS}
+	}
+	t.Cleanup(func() { renameFile = old })
+
+	if err := Write(p, []byte(`{"v":2}`), 0o600); err == nil {
+		t.Fatal("EROFS 不该被降级成原地覆写")
+	}
+	if got := strings.TrimSpace(string(read(t, p))); got != `{"v":1}` {
+		t.Fatalf("失败后正文被改了: %s", got)
+	}
+}
 
 func write(t *testing.T, path string, b []byte) {
 	t.Helper()

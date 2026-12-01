@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"traework2api/internal/prompt"
+	"traework2api/internal/safefile"
 )
 
 // Config 顶层配置。
@@ -642,9 +643,8 @@ func SaveFile(path string, c *Config) error {
 			return err
 		}
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	// 走 safefile：临时文件 fsync 后才 rename；Docker 里 config.json 常常是单文件
+	// bind mount，rename 覆盖会 EBUSY，这时它会降级成原地覆写（否则面板改任何设置
+	// 都报 "rename /app/config.json.tmp /app/config.json: device or resource busy"）。
+	return safefile.Write(path, raw, 0o600)
 }

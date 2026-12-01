@@ -24,6 +24,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"traework2api/internal/safefile"
 )
 
 // hourlyKeep 小时桶的保留时长；超出后折叠为日桶。
@@ -437,13 +439,10 @@ func (r *Recorder) flush(force bool) {
 		log.Printf("[usage] 建目录失败: %v", err)
 		return
 	}
-	tmp := r.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		log.Printf("[usage] 写临时文件失败: %v", err)
-		return
-	}
-	if err := os.Rename(tmp, r.path); err != nil {
-		log.Printf("[usage] 原子替换失败: %v", err)
+	// safefile：临时文件 fsync 后才 rename；单文件 bind mount 下 rename 会 EBUSY，
+	// 它会降级成原地覆写（台账不能因为挂载方式写不进去）。
+	if err := safefile.Write(r.path, raw, 0o600); err != nil {
+		log.Printf("[usage] 落盘失败: %v", err)
 		return
 	}
 	// 只有真写成了才清 dirty：先清的话，落盘失败后台 ticker 看到 dirty=false 就不再重试，

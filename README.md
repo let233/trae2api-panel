@@ -78,12 +78,12 @@ Traework2API 是一个自托管的 **OpenAI 兼容反向代理网关**，把 Tra
 | 💬 **系统提示词改写** | `passthrough` / `custom` / `append` 三态，出站前替换或追加 |
 | 🎛 **模型开关与别名** | 每条模型（**含 `-max` 大窗口档**）一个独立开关：关掉的既不进 `/v1/models`，调用直接 400；别名映射把客户端写死的 `gpt-4o` / `claude-*` 落到真模型上。都在面板里点，存进 `config.json`，保存即生效 |
 | 💯 **积分只认账号真值** | 上游流里没有积分字段，唯一真值是账号额度差值（`internal/usage/credit.go`）；请求粒度的单价估算已整块删除，模型 / 时段维度按 `credit_rate × token` 分摊并明确标注为分摊 |
-| 🔑 **凭证直加（Token 为主凭证）** | 粘一串 `cloudIdeJwt` 就落盘进池，**全程不换票**；`refreshToken` 有就存、没有也照加。理由见[本次更新](#本次更新v2026122433)——换票成不成功根本不是「这个号能不能用」的判据 |
+| 🔑 **凭证直加（Token 为主凭证）** | 粘一串 `cloudIdeJwt` 就落盘进池，**全程不换票**；`refreshToken` 有就存、没有也照加。理由见[本次更新](#本次更新v2026122546)——换票成不成功根本不是「这个号能不能用」的判据 |
 | 🧬 **设备身份随票落盘** | 客户端 1.107.x 起换票要 `DeviceInfo`(12 项) + `DeviceProof`（EC P-256 签名），而 refreshToken **绑死在签发它的那套设备上**（换 device_id / 换密钥一律 `20403 Token device not match`）。密钥对与机器标识随凭证同生共死：登录时生成、每次换票复用、落盘与导出都带上 |
 | 📦 **批量导入 / 导出** | 认三家具代表性的备份形状（`{accounts:[…]}` / `pool.json` v1.x / `cloudIdeJwt`）+ 本仓嵌套凭证，多选文件 / 拖放 / 粘贴，选完自动解析预览、后台作业带进度；导出四种格式，四种都能再次导入 |
 | 🖥️ **Web 管理面板** | 内嵌单页面板（明暗主题 + ≤760px 手机抽屉导航）：账号池运维 / **模型测速** / 模型列表（按通道分列）/ 积分构成 / 用量与请求记录 / 在线改配置（**全量热生效，没有「改了要重启」的字段**），见 [管理面板](#管理面板) |
 
-## 本次更新（v2026.12.2.433）
+## 本次更新（v2026.12.2.546）
 
 ### 本轮（相对 v2026.12.1.2031）
 
@@ -132,6 +132,14 @@ Traework2API 是一个自托管的 **OpenAI 兼容反向代理网关**，把 Tra
   账号池概览的用量回填是双层循环（每 5 秒轮询一次，号一多就退化），改成 uid→行号索引、复用同一份 `List`；
   用量快照对每个桶都 `time.ParseInLocation` 一次时间片字符串，上万桶时解析本身成了开销，改成按 scope 记忆
   （解析失败的脏 scope 单独记，行为与逐桶解析完全一致）。
+- **Docker 单文件 bind mount 下改不动配置（`internal/safefile`）**
+  `docker-compose.yml` 把 `./config.json` 以**单文件**挂进容器，它和挂载点同一个 inode，`rename` 覆盖必回
+  `EBUSY`——面板上就是 `rename /app/config.json.tmp /app/config.json: device or resource busy`，改任何设置都失败，
+  而用量台账 `data/usage.json` 在同类挂载下也一样。`safefile.Write` 现在只对「目标换不掉」这一类错误
+  （`EBUSY` / `EXDEV` / `EPERM` / `EACCES` / `ENOTSUP`）降级成**原地覆写**（截断写 + `fsync`），并打一条 WARN 说明
+  这是挂载方式逼出来的、本次写入不原子；只读文件系统（`EROFS`）之类照常报错，不静默改语义。
+  `WriteKeep` 覆写前已留 `.bak`、`Read` 会回退到它，所以降级路径仍有上一份可退。配置保存与用量落盘都改走这条路
+  ——原先各自 `os.WriteFile` + `os.Rename`，是两份同样会撞 `EBUSY` 的实现。
 - **仓库迁到 `let233/trae2api-panel` 后的地址修正**：镜像名从上游 owner 改成 `ghcr.io/let233/trae2api-panel`，补上 `docker pull` 直达命令；顶部加 release / CI / stars 三个动态徽章，badge 跟仓库走，不再手写版本串。
 - **新增「预编译二进制」入口**：Release 包里已经含 `tw2api`、`config.example.json` 与 README，解压就能跑，不需要 clone、不需要 Go、不需要 Docker——原先只有「Docker」和「本机 `go build`」两条路，对只想要个二进制的人绕远了。
 - **内置 `client_id` 拼写修正**：上一版 README 把 `ono9krqynydwx5` 抄成了 `ono9krqydwx5`（少一个 `ny`）。这种串写错不会当场报错，只会让「留空就当内置档」悄无声息地变成一个不存在的档，换票恒 `10101`——现已与源码、面板占位符三处对齐。
@@ -185,6 +193,7 @@ Traework2API 是一个自托管的 **OpenAI 兼容反向代理网关**，把 Tra
 
 | 版本 | 时间（上海） | 主要内容 |
 |---|---|---|
+| **v2026.12.2.546** | 2026-12-02 05:46 | Docker 单文件 bind mount 下改不动配置 / 写不进台账（`rename` 回 `EBUSY`）→ `safefile` 只对该类错误降级为原地覆写，`config.json` 与 `data/usage.json` 统一走它 |
 | **v2026.12.2.433** | 2026-12-02 04:33 | 模型开关与别名（面板里点、保存即生效）、本地前缀命中估算（上游明文通道不报缓存字段）、真实积分改为账号额度差值（删除单价估算）、请求记录去积分列并加缓存两列、两处 O(n²) 修复；另含仓库地址修正 / 预编译二进制入口 / `client_id` 拼写修正 |
 | v2026.12.1.2031 | 2026-12-01 20:31 | 凭证直加（Token 为主凭证）、换票设备身份、批量导入导出、模型测速页、积分构成页、配置全量热生效，另有 14 项修复 |
 
@@ -198,7 +207,7 @@ Traework2API 是一个自托管的 **OpenAI 兼容反向代理网关**，把 Tra
 
 ```bash
 # linux amd64 为例；windows 下是 .zip，换成解压即可
-V=v2026.12.2.433
+V=v2026.12.2.546
 curl -LO https://github.com/let233/trae2api-panel/releases/download/$V/traework2api-panel-$V-linux-amd64.tar.gz
 curl -LO https://github.com/let233/trae2api-panel/releases/download/$V/checksums.txt
 sha256sum -c checksums.txt --ignore-missing      # 只校验已下载的那个包
@@ -222,6 +231,8 @@ cp config.example.json config.json
 
 # 3. 启动
 docker compose up -d --build      # 本地构建；只是跑起来可以省掉 --build 直接拉 ghcr 镜像
+#   config.json 是单文件挂载：对它 rename 会回 EBUSY，写入已自动降级为原地覆写
+#   （见「本次更新」里的单文件 bind mount 一条），不需要把挂载改成目录
 #   拉到的是多架构镜像：docker pull ghcr.io/let233/trae2api-panel:latest
 
 # 4. 验证
@@ -269,7 +280,7 @@ Trae 登录页强制回调 `127.0.0.1`，但浏览器与服务器不需要同机
 **换票不再是加号的必经之路**（2026-12-01 起）：`cloudIdeJwt` 本身就是凭证，面板「添加账号」
 粘一串就落盘进池，`refreshToken` 有就存、没有也照加。旧实现必换票，导致「只拿到 Token」和
 「RT 已被轮换」的号一个都加不进来 —— 实测那批号的 `ExchangeToken` 回 `401 / 20101`，而同一枚
-`cloudIdeJwt` 的签到与额度接口都是 `200`。理由与边界见[本次更新](#本次更新v2026122433)。
+`cloudIdeJwt` 的签到与额度接口都是 `200`。理由与边界见[本次更新](#本次更新v2026122546)。
 
 **`ClientID` 与账号强绑定，别改**（2026-10-15 实测）：`refresh token` 是**按 `ClientID` 铸**的，
 换票时两者必须同档，跨档一律 `10101 无效参数`（2×2 全交叉矩阵在两个 host 上、正序倒序各跑一遍，
