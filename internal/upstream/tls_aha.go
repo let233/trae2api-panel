@@ -40,14 +40,14 @@ var ahaSpec = &utls.ClientHelloSpec{
 		// 抓到的具体值不复用（复用反而是稳定特征）。
 		&utls.UtlsGREASEExtension{},
 		&utls.SNIExtension{},
-		&utls.GenericExtension{Id: 23, Data: []byte{}},      // extended_master_secret
+		&utls.GenericExtension{Id: 23, Data: []byte{}},        // extended_master_secret
 		&utls.GenericExtension{Id: 65281, Data: []byte{0x00}}, // renegotiation_info
 		// 三条曲线：x25519 / secp256r1 / secp384r1。没有 PQ 混合曲线，这是 aha 的特征。
 		&utls.SupportedCurvesExtension{Curves: []utls.CurveID{
 			utls.X25519, utls.CurveID(0x0017), utls.CurveID(0x0018),
 		}},
 		&utls.GenericExtension{Id: 11, Data: []byte{0x01, 0x00}}, // ec_point_formats: uncompressed
-		&utls.GenericExtension{Id: 35, Data: []byte{}},            // session_ticket
+		&utls.GenericExtension{Id: 35, Data: []byte{}},           // session_ticket
 		// ALPN 在抓包里是 h2 + http/1.1。本仓关了 h2（见 wire.go），
 		// 所以运行时会被 specWithALPN 覆盖成只有 http/1.1 —— 这是唯一的有意偏差，
 		// 理由见 tls.go 的 alpnForWire。

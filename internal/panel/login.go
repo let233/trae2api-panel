@@ -7,10 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
@@ -41,9 +39,9 @@ const loginTTL = 15 * time.Minute
 // 几条的差异确实来自回调地址本身。
 //
 // 结论：公网回跳在架构上做不到——回调必须是**浏览器那台机器**的 127.0.0.1:18080/authorize，
-// 面板在服务器上，永远不可能是那个 host。想免粘贴只有两条：① 浏览器所在机器跑个本机中继
-// （把 127.0.0.1:18080/authorize 收到的查询串转给面板）；② **refreshToken 直登**
-// （见 loginRefresh，已实现，最稳）。粘贴回跳那条路保持可用。
+// 面板在服务器上，永远不可能是那个 host。所以面板的加号主入口是**凭证直加**（见 credential_add.go：
+// 粘 Token 直接落盘，与参考项目 src/auth.py:1760 add_account 同一条管线），浏览器回跳链接只是
+// 第二条输入通道——两条路都走 addCredential，都不换票。
 //
 // 注：c3h3-ci/ai-proxy 的「授权页可向任意可达地址交付 token」来自它另一条登录入口
 // （账号密码登录把凭证 POST 到它自己的回调域 mon.zijieapi.com），**不适用于**这里的
@@ -56,6 +54,12 @@ type loginSession struct {
 	Machine string
 	Device  string
 	At      time.Time
+	// 设备身份（密钥对 + 描述）。只为**导入**准备：导入的是别人机器上签发的 refreshToken，
+	// 只有带上它原来那对密钥才换得动票（换密钥 ⇒ 上游回 20403）。
+	// 浏览器登录不走这里——新登录由 EnsureDeviceLocked 现生成密钥，把 RT 绑到本机。
+	Dev  auth.DeviceDesc
+	Priv string
+	Pub  string
 }
 
 type callbackCreds struct {
@@ -79,6 +83,21 @@ func intlHost(host string) (string, string) {
 	return "", ""
 }
 
+// loginRealmHosts 定下这次登录的 domain 与 API base：国内默认 trae.cn + OAuthHost，
+// 国际号按回调里带的 host 走它自己的域名。
+//
+// 抽出来是为了只算一次：早前换票前写一遍、落盘前又硬写一遍 "trae.cn"，后一遍会把国际号
+// 的域名顶掉，GetUserInfo 打到国内域名上就成了「上游没返回可用 UserID」。
+func loginRealmHosts(host, cnBase string) (domain, apiHost string) {
+	if domain, apiHost := intlHost(host); domain != "" {
+		return domain, apiHost
+	}
+	if strings.TrimSpace(cnBase) == "" {
+		cnBase = upstream.OAuthHost
+	}
+	return "trae.cn", cnBase
+}
+
 func randHex(n int) (string, error) {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
@@ -87,20 +106,36 @@ func randHex(n int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
+// clientID 当前生效的换票 client_id（面板热改值 → 内置 TRAE.stable）。
+func (p *Panel) clientID() string {
+	if p.cfg.Upstream == nil {
+		return upstream.ClientID
+	}
+	return p.cfg.Upstream.ClientIDValue()
+}
+
 // loginURL 按地区生成登录链接：国际版同参数换域（www.trae.ai）+ 国际版客户端版本号。
 // ponytail: 参数集与国内版逐项一致——实测国际版登录页认这套（client_id 两边相同）。
-func loginURL(machine, device, realm string) (string, error) {
+func loginURL(machine, device, realm, clientID string) (string, error) {
 	trace, err := randHex(8)
 	if err != nil {
 		return "", err
 	}
 	q := url.Values{}
 	q.Set("login_version", "1")
-	q.Set("auth_from", "solo")
+	// auth_from 与 client_id 必须同档：trae 档（IDE/TRAE.stable）签出来的票才归
+	// ono9krqynydwx5 管；写成 solo 就是「SOLO 线签发的票」，换票恒 10101。
+	// 参数集照 D:\c\trae_cn逆向 trae/auth.py 的 build_login_url（auth_from="trae"）。
+	q.Set("auth_from", "trae")
 	q.Set("login_channel", "native_ide")
-	q.Set("plugin_version", "2.3.62834")
+	q.Set("plugin_version", "2.3.108162") // TRON_BUILD，逆向实测值
 	q.Set("auth_type", "local")
-	q.Set("client_id", upstream.ClientID)
+	// 与换票用同一个 client_id：登录页签出来的票就绑在这个 client 上，
+	// 两边不一致 → 刚登录完换票就 10101「ClientID 不匹配」。
+	if strings.TrimSpace(clientID) == "" {
+		clientID = upstream.ClientID
+	}
+	q.Set("client_id", clientID)
 	q.Set("redirect", "0")
 	q.Set("login_trace_id", trace)
 	q.Set("auth_callback_url", traeCallback)
@@ -116,7 +151,10 @@ func loginURL(machine, device, realm string) (string, error) {
 		host, ver = "https://www.trae.ai", upstream.IdeVersionIntl
 	}
 	q.Set("x_app_version", ver)
-	q.Set("x_app_type", "stable")
+	q.Set("x_app_type", "trae")
+	q.Set("x_env", "prod")
+	q.Set("loginScope", "toc|tob")
+	q.Set("doubao_passport", "1") // auth_from=trae 时客户端会带：走豆包通行证登录页
 	return host + "/authorization?" + q.Encode(), nil
 }
 
@@ -146,7 +184,7 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 			realm = auth.RealmIntl
 		}
 	}
-	link, err := loginURL(machine, device, realm)
+	link, err := loginURL(machine, device, realm, p.clientID())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "login url failed")
 		return
@@ -197,7 +235,12 @@ func (p *Panel) loginFinish(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid, "nickname": nick})
 }
 
-// completeLogin 换票 → GetUserInfo → 落盘 → 进池 → 删会话。手动粘贴回调就走这一条路。
+// completeLogin 浏览器授权流程的收尾：把回跳参数里的 Token 直接落盘（不换票）→ 进池 → 删会话。
+//
+// 换票这一步按参考项目整段删掉了。src/auth.py:1760 的 add_account 从不拿 refreshToken 换票：
+// 回跳参数 userJwt.Token 本身就是 Cloud-IDE-JWT，是凭证本体；refreshToken 只是随行保存的可选
+// 字段。本仓原来必换票（v3 DeviceProof），结果「只有 Token」和「RT 已轮换」的号一律加不进来——
+// 测试账号 26 个号里有 4 个只有 cloudIdeJwt，ExchangeToken 必然回 401 / 20101。
 func (p *Panel) completeLogin(id string, cb callbackCreds) (uid, nick string, code int, err error) {
 	p.loginMu.Lock()
 	sess, ok := p.logins[id]
@@ -209,132 +252,30 @@ func (p *Panel) completeLogin(id string, cb callbackCreds) (uid, nick string, co
 	if !ok {
 		return "", "", http.StatusBadRequest, errLoginSession
 	}
-	if p.cfg.Upstream == nil {
-		return "", "", http.StatusServiceUnavailable, errors.New("上游不可用")
-	}
-	// 国际账号的 OAuth host 来自回调的 host 参数——必须在换票之前落到 a.ApiHost 上，
-	// RefreshToken（ExchangeToken）就是拿它当 base 的。国内回调留空，让客户端回落到
-	// 自己的 OAuthHost（测试注入的假上游也是靠这个回落接上的）。
-	a := &auth.Auth{
+	uid, nick, code, err = p.addCredential(addCred{
+		Token:        cb.Access,
 		RefreshToken: cb.Refresh,
-		AccessToken:  cb.Access,
-		ExpiresAt:    cb.Expires,
-		MachineID:    sess.Machine,
-		DeviceID:     sess.Device,
-	}
-	if domain, apiHost := intlHost(cb.Host); domain != "" {
-		a.Domain, a.ApiHost = domain, apiHost
-	}
-	if cb.Refresh != "" {
-		if err := p.cfg.Upstream.RefreshToken(a); err != nil {
-			log.Printf("panel: login exchange failed id=%s: %v", id, err)
-			// 换票被拒的真因（10101/20101/20403/20405）已在 upstream 侧翻成人话，透出去让面板说清楚。
-			msg := "换票失败：上游没接受这个 refreshToken"
-			var ue *upstream.Error
-			if errors.As(err, &ue) && ue.Msg != "" {
-				msg += "——" + ue.Msg
-			}
-			return "", "", http.StatusBadGateway, errors.New(msg)
-		}
-	} else if a.AccessToken == "" {
-		return "", "", http.StatusBadRequest, errors.New("回调里没有 refreshToken")
-	}
-	uid, nick, ent, infoErr := p.cfg.Upstream.GetUserInfo(a)
-	verified := infoErr == nil && uid != "" // uid 由上游给出才算可信
-	if !verified {
-		uid = cb.UID // 兜底：回调里的 uid（面板请求方可控）
-	}
-	if nick == "" {
-		nick = cb.Nickname
-	}
-	if ent == "" {
-		ent = cb.Ent
-	}
-	if !validUID(uid) {
-		log.Printf("panel: login rejected uid")
-		return "", "", http.StatusBadRequest, errors.New("上游没返回可用的 UserID")
-	}
-	// 未经上游确认的 uid 不许覆盖已有账号：uid 在 /panel/api/overview 里直接列着，不设这道闸
-	// 就能拿自己的 refreshToken 顶掉任意账号的 auths 文件与池内凭证（原凭证不可找回）。
-	if !verified && p.cfg.Pool != nil && p.cfg.Pool.AuthByUID(uid) != nil {
-		log.Printf("panel: login rejected unverified uid overwrite")
-		return "", "", http.StatusBadRequest, errors.New("上游未确认该账号，不能覆盖已有账号")
-	}
-	path, err := authPath(p.cfg.AuthDir, uid)
+		UserID:       cb.UID,
+		Label:        cb.Nickname,
+		Host:         cb.Host,
+		Expires:      cb.Expires,
+		// 导入带过来的原机身份：空值会被 EnsureDeviceLocked 补成真机信息，
+		// 有值则原样保留——换票时换了密钥上游会回 20403。
+		MachineID: sess.Machine,
+		DeviceID:  sess.Device,
+		Priv:      sess.Priv,
+		Pub:       sess.Pub,
+		Dev:       sess.Dev,
+	})
 	if err != nil {
-		return "", "", http.StatusBadRequest, errors.New("bad uid")
+		// 上游确认失败不是错误（Token 过期时 GetUserInfo 必然失败），只有真拒绝才走到这里；
+		// 具体原因 addCredential 已经写成面板上看得懂的话。
+		return "", "", code, err
 	}
-	if err := os.MkdirAll(p.cfg.AuthDir, 0o755); err != nil {
-		return "", "", http.StatusInternalServerError, errors.New("auth dir failed")
-	}
-	a.UID = uid
-	a.Nickname = nick
-	a.EnterpriseID = ent
-	a.Domain, a.ApiHost = "trae.cn", upstream.OAuthHost
-	if domain, apiHost := intlHost(cb.Host); domain != "" {
-		a.Domain, a.ApiHost = domain, apiHost
-	}
-	a.FilePath = path
-	if err := a.SaveAtomic(); err != nil {
-		log.Printf("panel: login save failed uid=%s", uid)
-		return "", "", http.StatusInternalServerError, errors.New("写入 auths 失败")
-	}
-	p.cfg.Pool.Add(a)
 	p.loginMu.Lock()
 	delete(p.logins, id)
 	p.loginMu.Unlock()
-	log.Printf("panel: account added uid=%s", uid)
-	return uid, nick, http.StatusOK, nil
-}
-
-// loginRefresh refreshToken 直登：不经过浏览器，把一条 refreshToken 直接换成凭证落盘。
-//
-// 与授权页回跳能不能落到本面板无关，是最稳的一条兜底（用户的 refreshToken 有效期以年计）。
-// 换票、取用户信息、落盘、进池全部复用 completeLogin——只是凭证来源从「回跳参数」换成
-// 「用户手输」，所以这里造一个一次性会话再调它。
-func (p *Panel) loginRefresh(w http.ResponseWriter, r *http.Request) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<13))
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "read body failed")
-		return
-	}
-	var req struct {
-		RefreshToken string `json:"refresh_token"`
-		Realm        string `json:"realm"`
-	}
-	if json.Unmarshal(raw, &req) != nil {
-		writeErr(w, http.StatusBadRequest, "bad body")
-		return
-	}
-	rt := strings.TrimSpace(req.RefreshToken)
-	if rt == "" || len(rt) > 4096 {
-		writeErr(w, http.StatusBadRequest, "refresh_token 为空或过长")
-		return
-	}
-	machine, err1 := randHex(16)
-	device, err2 := randHex(16)
-	id, err3 := randHex(16)
-	if err1 != nil || err2 != nil || err3 != nil {
-		writeErr(w, http.StatusInternalServerError, "random failed")
-		return
-	}
-	p.loginMu.Lock()
-	if p.logins == nil {
-		p.logins = map[string]loginSession{}
-	}
-	p.logins[id] = loginSession{Machine: machine, Device: device, At: time.Now()}
-	p.loginMu.Unlock()
-	cb := callbackCreds{Refresh: rt}
-	if req.Realm == auth.RealmIntl {
-		// 国际版的换票 base 是它的 OAuth host（与回调 host 参数同一套判据）。
-		cb.Host = upstream.UgHostIntl
-	}
-	uid, nick, code, err := p.completeLogin(id, cb)
-	if err != nil {
-		writeErr(w, code, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid, "nickname": nick})
+	return uid, nick, code, nil
 }
 
 func parseCallback(raw string) (callbackCreds, error) {

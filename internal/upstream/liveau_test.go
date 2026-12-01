@@ -391,7 +391,9 @@ func TestLiveAccountChatStream(t *testing.T) {
 //	TW2A_LIVE_CHAT=1 TW2A_ONCE_MODEL=Doubao-Seed-2.1-Turbo //	  go test -tags liveauth ./internal/upstream -run TestLiveAccountChatOnce -v
 func TestLiveAccountChatOnce(t *testing.T) {
 	fp := os.Getenv("TW2A_ONCE_FP")
-	if fp == "" { fp = "chrome_133" }
+	if fp == "" {
+		fp = "chrome_133"
+	}
 	if err := SetTLSFingerprint(fp); err != nil {
 		t.Fatal(err)
 	}

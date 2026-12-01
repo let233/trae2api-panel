@@ -26,8 +26,8 @@ import (
 )
 
 var probeHosts = []string{
-	"api5-normal.mchost.guru",        // CN agent
-	"api.trae.cn",                    // CN ug
+	"api5-normal.mchost.guru",       // CN agent
+	"api.trae.cn",                   // CN ug
 	"api5-normal-alisg.mchost.guru", // INTL agent
 	"growsg-normal.trae.ai",         // INTL ug
 }

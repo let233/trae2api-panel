@@ -233,3 +233,108 @@ func TestNeedsRefreshLocked(t *testing.T) {
 		t.Error("expired token should need refresh under lock")
 	}
 }
+
+// 旧版 SaveAtomic 会把内存里为空的 refreshToken 覆盖掉盘上的真票，之后保活/签到就
+// 天天报「no refreshToken」，而文件里明明有票。落盘前必须先把盘上的秘密捡回来。
+func TestSaveAtomicKeepsDiskRefreshToken(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "trae-u9.json")
+	first := &Auth{
+		AccessToken: "at-old", RefreshToken: "rt-old", ExpiresAt: 1786805537,
+		Domain: "trae.cn", ApiHost: "https://api.trae.cn", MachineID: "m", DeviceID: "d",
+		UID: "u9", FilePath: fp,
+	}
+	if err := first.SaveAtomic(); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	// 模拟「只加载了访问票」的实例：内存里 refreshToken 为空，只有过期时间变了。
+	second := &Auth{AccessToken: "at-new", ExpiresAt: 1786809999, UID: "u9", FilePath: fp}
+	if err := second.SaveAtomic(); err != nil {
+		t.Fatalf("save2: %v", err)
+	}
+	raw, err := os.ReadFile(fp)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	b, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("reparse: %v", err)
+	}
+	if b.RefreshToken != "rt-old" {
+		t.Errorf("refreshToken on disk = %q, want rt-old (被空值覆盖了)", b.RefreshToken)
+	}
+	if b.AccessToken != "at-new" || b.ExpiresAt != 1786809999 {
+		t.Errorf("新票没写进去: %+v", b)
+	}
+	if b.DeviceID != "d" || b.MachineID != "m" {
+		t.Errorf("设备标识被清空: %+v", b)
+	}
+	if second.RefreshTokenValue() != "rt-old" {
+		t.Errorf("内存里也该捡回 refreshToken，got %q", second.RefreshTokenValue())
+	}
+}
+
+func TestParseAcceptsAliasesAndPrefixes(t *testing.T) {
+	raw := []byte(`{
+	  "auth": {
+	    "accessToken": "Cloud-IDE-JWT at-value",
+	    "rt": "rt-alias",
+	    "deviceId": "d1",
+	    "machineId": "m1",
+	    "deviceKeys": {"privateKeyPem": "PRIV", "publicKeyPem": "PUB"},
+	    "device": {"deviceName": "BOX", "deviceModel": "MODEL", "deviceBrand": "BR",
+	               "deviceCpu": "CPU", "osName": "Windows 11", "osVersion": "10.0"}
+	  },
+	  "account": {"uid": "u7"}
+	}`)
+	a, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if a.RefreshTokenValue() != "rt-alias" {
+		t.Errorf("rt alias = %q", a.RefreshTokenValue())
+	}
+	if a.JWT() != "at-value" {
+		t.Errorf("prefix 没剥: %q", a.JWT())
+	}
+	priv, pub := a.DeviceKeys()
+	if priv != "PRIV" || pub != "PUB" {
+		t.Errorf("deviceKeys 没认: %q %q", priv, pub)
+	}
+	dev := a.DeviceDescValue()
+	if dev.Name != "BOX" || dev.Brand != "BR" || dev.CPU != "CPU" || dev.OSInfo != "Windows 11" {
+		t.Errorf("设备描述没认: %+v", dev)
+	}
+	if id, mid := a.DeviceIdent(); id != "d1" || mid != "m1" {
+		t.Errorf("设备标识没认: %q %q", id, mid)
+	}
+}
+
+// EnsureDeviceLocked 只能补缺，不能覆盖已有值：换掉密钥对，上游换票就是 20403。
+func TestEnsureDeviceLockedNeverOverwrites(t *testing.T) {
+	priv, pub, err := GenerateDeviceKeyPair()
+	if err != nil {
+		t.Fatalf("keypair: %v", err)
+	}
+	a := &Auth{DeviceID: "keep-id", MachineID: "keep-m", DevicePrivateKey: priv, DevicePublicKey: pub}
+	if err := a.EnsureDeviceLocked(); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if a.DeviceID != "keep-id" || a.MachineID != "keep-m" || a.DevicePrivateKey != priv || a.DevicePublicKey != pub {
+		t.Fatalf("覆盖了已有设备身份（换密钥 = 上游 20403）")
+	}
+	b := &Auth{}
+	if err := b.EnsureDeviceLocked(); err != nil {
+		t.Fatalf("ensure empty: %v", err)
+	}
+	if b.DeviceID == "" || b.MachineID == "" || b.DevicePrivateKey == "" || b.DevicePublicKey == "" {
+		t.Fatalf("没补齐设备身份: %+v", b)
+	}
+	pub2, err2 := PublicKeyPEMFromPrivate(b.DevicePrivateKey)
+	if err2 != nil {
+		t.Fatalf("derive pub: %v", err2)
+	}
+	if pub2 != b.DevicePublicKey {
+		t.Error("公钥与私钥不匹配")
+	}
+}

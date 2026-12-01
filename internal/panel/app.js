@@ -104,6 +104,30 @@ function tag(cls, text, title) {
   return '<span class="tag ' + cls + '"' + (title ? ' title="' + esc(title) + '"' : '') + '>' + esc(text) + '</span>';
 }
 
+// copyText 复制到剪贴板。必须留 execCommand 兜底：navigator.clipboard 只在安全上下文
+// （https / localhost）可用，而面板经常是从局域网 IP 用 http 打开的——那时 clipboard
+// 是 undefined，直接调用会静默失败，用户以为点了没反应。
+function copyText(text) {
+  const done = () => toast('已复制 ' + text);
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(done, () => fallbackCopy(text, done));
+    return;
+  }
+  fallbackCopy(text, done);
+}
+function fallbackCopy(text, done) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;top:-1000px;left:-1000px;opacity:0';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+  document.body.removeChild(ta);
+  if (ok) done(); else toast('复制失败，请手动选中：' + text);
+}
+
 /* ── 密钥门 ───────────────────────────────────────────────────────── */
 function openKey() {
   const v = $('keyVeil');
@@ -127,7 +151,7 @@ async function submitKey() {
 }
 
 /* ── 路由 ─────────────────────────────────────────────────────────── */
-const TITLES = { accounts: '账号池', models: '模型', usage: '用量', packages: '积分构成', config: '配置', logs: '运行日志' };
+const TITLES = { accounts: '账号池', models: '模型列表', speed: '模型测速', usage: '用量', packages: '积分构成', config: '配置', logs: '运行日志' };
 function go(v) {
   navSet(false);
   view = v;
@@ -136,7 +160,7 @@ function go(v) {
   $('ttl').textContent = TITLES[v];
   if (!ready) return;                    // 认证探测通过后 start() 会再调一次
   if (v === 'accounts') loadOverview(true);
-  if (v === 'models' && !$('mdBody').children.length) loadModels();
+  if (v === 'models' && !$('mdCols').children.length) loadModels();
   if (v === 'usage') loadUsage(true);
   if (v === 'packages') loadPackages();
   if (v === 'config') loadConfig();
@@ -256,12 +280,25 @@ function ago(t) {
 let checkinState = {};
 
 function renderAccounts(list) {
+  accAll = list || [];
+  // 选择集跟着真实账号收缩：号被移除后不留幽灵 uid（否则批量操作会带一堆 404 回来）。
+  const live = new Set(accAll.map(a => String(a.uid)));
+  for (const u of Array.from(accSel)) if (!live.has(u)) accSel.delete(u);
+  const pg = accPageRows();
   const tb = $('accBody');
-  if (!list.length) {
-    tb.innerHTML = '<tr><td colspan="11"><div class="empty"><div class="big">账号池是空的</div>点击右上角「添加账号」，用浏览器登录一个 Trae 账号</div></td></tr>';
+  if (!accAll.length) {
+    tb.innerHTML = '<tr><td colspan="13"><div class="empty"><div class="big">账号池是空的</div>点右上角「+」粘贴 Token 加号，或在同一个弹窗里切到「导入凭证」批量导入</div></td></tr>';
+    renderPager();
+    renderSelBar();
     return;
   }
-  tb.innerHTML = list.map(a => {
+  if (!pg.page.length) {
+    tb.innerHTML = '<tr><td colspan="13"><div class="empty"><div class="big">没有匹配的账号</div>换个关键词试试</div></td></tr>';
+    renderPager();
+    renderSelBar();
+    return;
+  }
+  tb.innerHTML = pg.page.map(a => {
     const cls = a.disabled ? 'off' : (a.cooling ? 'cool' : '');
     const st = [];
     if (a.disabled) st.push(tag('bad', '已禁用'));
@@ -299,7 +336,11 @@ function renderAccounts(list) {
     if (!a.paused) acts.push('<button class="xs" data-a="pause" data-u="' + esc(a.uid) + '" title="不上对话流量；签到/保活/领权益照常">暂停选号</button>');
     if (a.paused) acts.push('<button class="xs" data-a="unpause" data-u="' + esc(a.uid) + '">恢复选号</button>');
     acts.push('<button class="xs danger" data-a="remove" data-u="' + esc(a.uid) + '">移除</button>');
-    return '<tr class="' + cls + '"><td class="mark" aria-hidden="true"><i></i></td>' +
+    const sel = accSel.has(String(a.uid));
+    return '<tr class="' + cls + '">' +
+      '<td class="c-sel"><input type="checkbox" class="accag" data-u="' + esc(a.uid) + '"' +
+        (sel ? ' checked' : '') + ' aria-label="选择账号"></td>' +
+      '<td class="mark" aria-hidden="true"><i></i></td>' +
       '<td class="who"><div class="nm">' + (a.realm === 'intl' ? '<span class="tag mute">国际</span> ' : '') + esc(a.nickname || a.uid) + '</div><div class="id">' + esc(a.uid) + '</div></td>' +
       '<td>' + st.join(' ') + '</td>' +
       '<td class="cred" title="' + esc(credTitle(a)) + '">' + credCell(a) + '</td>' +
@@ -313,6 +354,8 @@ function renderAccounts(list) {
       '<td class="num" style="color:var(--ink-3)">' + ago(a.last_success) + '</td>' +
       '<td class="c-acts"><div class="acts">' + acts.join('') + '</div></td></tr>';
   }).join('');
+  renderPager();
+  renderSelBar();
 }
 
 // renderExpiry 积分到期提醒：按「最近到期日」给每号一行，回答「哪天会作废多少、
@@ -468,15 +511,22 @@ function switchLabel(cfg) {
   return rest ? label + ' ' + cfg : label;
 }
 
-/* ── 模型筛选/排序/搜索（抄自 WorkBuddy 面板，字段按 TRAE 载荷裁到实有项）─────
-   模型目录一次拉全（十几条），筛选与排序全部在前端完成：改条件零延迟，也不会
-   因为调一次筛选就打一次上游——/panel/api/models 是直连上游的实时查询，很贵。
+/* ── 模型列表：按通道分列（一个通道一列）──────────────────────────────────
+   上游按 function 分组（solo_work_lite=Work / solo_coder=Coder），这里直接把分组
+   变成列。筛选/排序仍全部在前端完成：模型目录一次拉全，改条件零延迟，也不会因为
+   调一次筛选就打一次上游——/panel/api/models 是直连上游的实时查询，很贵。
    条件之间是 AND；每个条件为空即不参与判定。 */
 let mdAll = [];
 let mdFilter = { q: '', realm: '', fn: '', sort: 'default' };
 // 通道（function）展示名：solo_work_lite = Work、solo_coder = Coder。
 const FN_LABEL = { solo_work_lite: 'Work', solo_coder: 'Coder' };
 function fnLabel(fn) { return FN_LABEL[fn] || fn || '—'; }
+// MD_COLS 列的顺序与标题。上游只给这两个 function 值，别的（含空）一律进「未归类」列：
+// 不按未知值动态造列，否则上游多返回一个枚举值就会多出一列空列。
+const MD_COLS = [
+  { key: 'solo_work_lite', title: 'Work' },
+  { key: 'solo_coder', title: 'Coder' },
+];
 // mdSearchText 参与关键字搜索的字段（ID / 展示名 / 能力）。
 function mdSearchText(m) {
   return [m.id, m.name, m.capability, mdCaps(m).map(c => c[1]).join(' ')].filter(Boolean).join(' ').toLowerCase();
@@ -519,51 +569,91 @@ function mdCaps(m) {
   if (m.legacy) out.push(['warn', '上代', m.legacy_reason || '客户端已隐藏，本仓仍放行']);
   return out;
 }
-// mdRowHtml 单个模型行（纯渲染，便于独立测试）。
-// 能力/状态做成胶囊挂在模型名下（照 WorkBuddy 的位置）：一列上游枚举（reasoning_model）
-// 每行都长一样，读不出差别；拆成能扫的胶囊才有信息量。
+// mdRowHtml 单个模型卡片（纯渲染，便于独立测试）。
+// 列已经代表通道，卡片里就不再重复「通道」标签；能力/状态做成胶囊挂在模型名下：
+// 一列上游枚举（reasoning_model）每行都长一样，拆成能扫的胶囊才有信息量。
 function mdRowHtml(m) {
   const tip = m.name ? ' title="' + esc(m.name) + '"' : '';
   const caps = mdCaps(m);
-  const capHtml = caps.length ? '<div class="id" style="margin-top:3px;white-space:normal">' +
-    caps.map(c => tag(c[0], c[1], c[2])).join(' ') + '</div>' : '';
-  return '<tr><td class="mark" aria-hidden="true"><i></i></td>' +
-    '<td class="who"' + tip + '><div class="nm">' + esc(m.id) + '</div>' +
-    (m.name ? '<div class="id">' + esc(m.name) + '</div>' : '') + capHtml + '</td>' +
-    '<td>' + thinkCell(m) + '</td>' +
-    '<td>' + tag('mute', fnLabel(m.function)) + '</td>' +
-    // 倍率：上游基准积分倍率（客户端选择器同源）。没有就是上游没给，显示 — 而不是编一个数。
-    // 0 是「限免」的合法值，不能用真值判断（否则限免行会掉成 —，唯一的信息正好被抹掉）。
-    '<td class="num">' + (m.credit_rate != null ? '<b>' + m.credit_rate.toFixed(2) + '×</b>' : '—') + '</td>' +
-    '<td class="num"' + (m.context_length_max ? ' title="声明口径 max ' + fmtNum(m.context_length_max) + '（本列显示的是 __dev 实际请求口径）"' : '') + '>' +
-      (m.context_length ? Math.round(m.context_length / 1000) + 'K' : '—') + '</td>' +
-    '<td class="num">' + (m.max_output_tokens ? Math.round(m.max_output_tokens / 1000) + 'K' : '—') + '</td></tr>';
+  // 胶囊并进 meta 行：卡片本身已经三行，再单起一行胶囊只是把列表拉长，
+  // 一列 40 个模型时光「一行一条」就多滚一屏。
+  const capHtml = caps.length ? caps.map(c => tag(c[0], c[1], c[2])).join(' ') : '';
+  // 倍率：上游基准积分倍率（客户端选择器同源）。没有就是上游没给，显示 — 而不是编一个数。
+  // 0 是「限免」的合法值，不能用真值判断（否则限免行会掉成 —，唯一的信息正好被抹掉）。
+  const rate = m.credit_rate != null
+    ? '<span class="md-rate">' + m.credit_rate.toFixed(2) + '×</span>'
+    : '<span class="md-rate mute">—</span>';
+  const ctx = m.context_length ? Math.round(m.context_length / 1000) + 'K' : '—';
+  const outp = m.max_output_tokens ? Math.round(m.max_output_tokens / 1000) + 'K' : '—';
+  const ctxTip = m.context_length_max
+    ? ' title="声明口径 max ' + fmtNum(m.context_length_max) + '（这里显示的是 __dev 实际请求口径）"' : '';
+  // data-copy 而不是把 id 塞进 onclick：事件用委托接（见 wiring），卡片重渲染一百次
+  // 也不用重新绑定；顺带躲开拼接字符串时对 id 里引号的转义问题。
+  return '<div class="md-item" data-copy="' + esc(m.id) + '"' + tip + '>' +
+    '<div class="md-item-head"><span class="md-item-id">' + esc(m.id) + '</span>' +
+      '<span class="md-copy">点击复制</span>' + rate + '</div>' +
+    (m.name ? '<div class="md-item-name">' + esc(m.name) + '</div>' : '') +
+    '<div class="md-item-meta">' + thinkCell(m) +
+      '<span class="md-sep">·</span><span' + ctxTip + '>上下文 ' + ctx + '</span>' +
+      '<span class="md-sep">·</span><span>输出 ' + outp + '</span>' +
+      (capHtml ? '<span class="md-sep">·</span>' + capHtml : '') + '</div>' +
+  '</div>';
+}
+// mdGroupByFunction 按通道把模型分到各列。**不做跨通道去重**：同一模型两条线都可用时
+// 两列各出现一次，这正是「这条线现在有哪些模型」要回答的事；去重会让 Coder 线上那份消失。
+function mdGroupByFunction(list) {
+  const cols = MD_COLS.map(c => ({ key: c.key, title: c.title, items: [] }));
+  const rest = { key: '', title: '未归类', items: [] };
+  for (const m of list) {
+    const hit = cols.find(c => c.key === m.function);
+    (hit || rest).items.push(m);
+  }
+  if (rest.items.length) cols.push(rest);
+  return cols;
+}
+// mdColumnHtml 一列：列头（标题 + 上游 function 原值 + 计数）+ 卡片列表。
+// 「未归类」列不显示 function 原值（它是空的），否则列头会挂一个空的小灰字。
+function mdColumnHtml(col) {
+  const body = col.items.length
+    ? col.items.map(m => mdRowHtml(m)).join('')
+    : '<div class="empty">该通道下没有模型</div>';
+  return '<section class="md-col">' +
+    '<header class="md-col-head"><span class="md-col-title">' + esc(col.title) + '</span>' +
+      (col.key ? '<span class="md-col-hint">' + esc(col.key) + '</span>' : '') +
+      '<span class="grow"></span>' +
+      '<span class="md-col-count">' + col.items.length + '</span></header>' +
+    '<div class="md-col-body">' + body + '</div></section>';
 }
 function renderModels() {
-  const tb = $('mdBody');
+  const box = $('mdCols');
   const list = mdSortList(mdAll.filter(m => mdMatch(m)));
   if (!list.length) {
-    tb.innerHTML = '<tr><td colspan="6"><div class="empty">' +
-      (mdAll.length ? '没有符合当前筛选条件的模型' : '上游未返回模型') + '</div></td></tr>';
+    box.innerHTML = '<div class="empty">' +
+      (mdAll.length ? '没有符合当前筛选条件的模型' : '上游未返回模型') + '</div>';
   } else {
-    tb.innerHTML = list.map(m => mdRowHtml(m)).join('');
+    box.innerHTML = mdGroupByFunction(list).map(col => mdColumnHtml(col)).join('');
   }
   const filtered = list.length !== mdAll.length;
-  // 限免是瞬时状态（促销一结束倍率就回原值），计数行也点一下，不用逐行找胶囊。
+  // 通道计数按**全量**算，不跟着筛选走：它是「这条线有多少模型」的目录信息。
+  const split = mdGroupByFunction(mdAll).filter(c => c.key)
+    .map(c => c.title + ' ' + c.items.length).join(' · ');
+  // 限免是瞬时状态（促销一结束倍率就回原值），计数行也点一下，不用逐卡找胶囊。
   const freeCount = mdAll.filter(m => m.free).length;
   $('mdCount').textContent = !mdAll.length ? ''
     : (filtered ? '命中 ' + list.length + ' / ' + mdAll.length + ' 个模型'
-      : mdAll.length + ' 个模型') + (freeCount ? ' · ' + freeCount + ' 个限免' : '');
+      : mdAll.length + ' 个模型')
+      + (split ? ' · ' + split : '')
+      + (freeCount ? ' · ' + freeCount + ' 个限免' : '');
   $('mdCount').className = filtered ? 'note src-off' : 'note';
 }
 function resetModelFilter() {
   mdFilter = { q: '', realm: '', fn: '', sort: 'default' };
-  $('mdQ').value = ''; $('mdRealm').value = ''; $('mdFn').value = ''; $('mdSort').value = 'default';
+  $('mdQ').value = ''; $('mdRealm').value = ''; $('mdSort').value = 'default';
   renderModels();
 }
 async function loadModels() {
-  const tb = $('mdBody');
-  tb.innerHTML = '<tr><td colspan="6"><div class="empty">正在向上游查询…</div></td></tr>';
+  const box = $('mdCols');
+  box.innerHTML = '<div class="empty">正在向上游查询…</div>';
   try {
     const d = await api('models');
     mdAll = d.data || [];
@@ -577,11 +667,182 @@ async function loadModels() {
     renderModels();
   } catch (e) {
     mdAll = [];
-    tb.innerHTML = '<tr><td colspan="6"><div class="empty">' + esc(e.message) + '</div></td></tr>';
+    box.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
     $('mdCount').textContent = '';
     $('mdNote').textContent = '查询失败';
   }
 }
+
+/* ── 模型测速（照 Trae2api-cn 的「模型连通性测试」）─────────────────────────
+   一条铁律：测的是**线上链路**。后端打的是本进程自己的 /v1/chat/completions
+   （见 cmd/server/modeltest.go），不是直连上游 —— 所以这里的数字包含鉴权、地区
+   前缀、模型改写、账号轮询与 SSE 聚合的真实开销，那正是用户关心的那一段。
+   执行是**串行**的：并发测速会互相抢账号、抢带宽，测出来的差异不能归因到模型。 */
+let spRows = [];
+let spBusy = false;
+// spParseModels 模型输入框 → 去重后的数组。逗号/分号/顿号/空格/换行都算分隔符：
+// 从模型列表页复制过来的一串通常混着换行和逗号。
+function spParseModels(txt) {
+  const seen = {};
+  const out = [];
+  for (const part of String(txt || '').split(/[\s,;，；、]+/)) {
+    const m = part.trim();
+    if (!m || seen[m]) continue;
+    seen[m] = 1;
+    out.push(m);
+  }
+  return out;
+}
+function spModeLabel(mode) { return mode === 'tool' ? '工具调用' : '文本回复'; }
+// spRowHtml 单行结果。详情列把「首字/总耗时」之外的证据都摊开：
+// 拿到的正文（证明模型真的回了话）、命中的工具名，或错误原文。
+// spMaxNote 把网关的 Max 回执翻成一句人话。
+// 勾了 Max 不等于生效：只有上游声明了 __max 变体、网关真的改写了出站 model 才算；
+// 反过来网关没留回执时写「未确认」——不能替上游猜一个结论出来。
+function spMaxNote(r) {
+  const m = r.max;
+  if (!m) return '';
+  if (m.state === 'applied') {
+    return '<div class="mx ok">Max 生效' + (m.model ? ' · 出站 ' + esc(m.model) : '') + '</div>';
+  }
+  if (m.state === 'ignored') return '<div class="mx no">Max 未生效 · 上游没声明更大窗口，按默认档发出</div>';
+  return '<div class="mx unk">Max 未确认 · 网关没留下出站证据</div>';
+}
+function spRowHtml(r) {
+  let res;
+  if (r.state === 'wait') res = tag('mute', '排队中');
+  else if (r.state === 'run') res = tag('warn', '测试中');
+  else res = r.ok ? tag('ok', '通过') : tag('bad', '失败');
+  return '<tr><td class="who"><div class="nm">' + esc(r.model) + '</div></td>' +
+    '<td>' + tag('mute', spModeLabel(r.mode)) + '</td>' +
+    '<td>' + res + '</td>' +
+    '<td class="num">' + (r.ttft ? r.ttft + ' ms' : '—') + '</td>' +
+    '<td class="num">' + (r.elapsed ? r.elapsed + ' ms' : '—') + '</td>' +
+    '<td class="det">' + spMaxNote(r) + (r.detail || '') +
+      (r.reasoning ? '<div class="rsn">思考 ' + r.reasoning + '</div>' : '') + '</td></tr>';
+}
+function spPaint() {
+  $('spBody').innerHTML = spRows.map(r => spRowHtml(r)).join('');
+  const done = spRows.filter(r => r.state === 'done').length;
+  const passed = spRows.filter(r => r.state === 'done' && r.ok).length;
+  $('spProgress').textContent = spRows.length
+    ? done + '/' + spRows.length + ' 完成' + (done ? '，通过 ' + passed : '') : '';
+  $('spSummary').textContent = !spRows.length ? '未运行'
+    : (done === spRows.length ? '完成：' + passed + ' / ' + spRows.length + ' 通过' : '运行中…');
+}
+async function runSpeedTest() {
+  if (spBusy) return;
+  const models = spParseModels($('spModels').value);
+  if (!models.length) { toast('先填要测的模型'); $('spModels').focus(); return; }
+  const modes = [];
+  if ($('spModeText').checked) modes.push('text');
+  if ($('spModeTool').checked) modes.push('tool');
+  if (!modes.length) { toast('至少选一种测试类型'); return; }
+  const timeout = Math.min(600, Math.max(10, Number($('spTimeout').value) || 120));
+  const max = $('spMax').checked;
+  const effort = $('spEffort').value;
+  // 笛卡尔积先全部铺成「排队中」再逐条改：界面上的进度表和最终结果表是同一张。
+  spRows = [];
+  for (const m of models) for (const mode of modes) spRows.push({ model: m, mode: mode, state: 'wait' });
+  $('spWrap').hidden = false;
+  spBusy = true; $('spRun').disabled = true;
+  spPaint();
+  try {
+    for (let i = 0; i < spRows.length; i++) {
+      const r = spRows[i];
+      r.state = 'run'; spPaint();
+      const t0 = Date.now();
+      try {
+        const d = await api('models/test', {
+          method: 'POST',
+          body: JSON.stringify({ model: r.model, mode: r.mode, timeout: timeout, max: max, effort: effort }),
+        });
+        r.ok = !!d.ok;
+        r.ttft = d.ttft_ms || 0;
+        r.reasoning = esc(d.reasoning || '');
+        // 网关的 Max 回执（没有就是没发/没拿到）：面板只转述，不自己判断。
+        r.max = d.max_state ? { state: d.max_state, model: d.upstream_model || '' } : null;
+        r.elapsed = d.elapsed_ms || (Date.now() - t0);
+        if (!d.ok) r.detail = esc(d.error || '未知错误');
+        else if (d.tool) r.detail = '工具 ' + esc(d.tool);
+        else r.detail = esc(d.reply || '');
+      } catch (e) {
+        r.ok = false; r.elapsed = Date.now() - t0; r.detail = esc(e.message);
+      }
+      r.state = 'done'; spPaint();
+    }
+  } finally {
+    spBusy = false; $('spRun').disabled = false; spPaint();
+  }
+  const passed = spRows.filter(r => r.ok).length;
+  toast('测速完成：' + passed + '/' + spRows.length + ' 通过', passed === spRows.length ? 'ok' : 'err');
+}
+// spFillFromModels 把模型列表页已拉到的模型填进输入框：省掉手打十几个名字。
+async function spFillFromModels() {
+  // 直接落在测速页时 mdAll 还是空的：这里顺手拉一次，而不是把用户赶去另一个页签。
+  // 两个视图用的是同一份数据（同一次 /models 响应），不会多打一次上游。
+  if (!mdAll.length) await loadModels();
+  if (!mdAll.length) { toast('上游没返回模型，先在「模型列表」页看看'); return; }
+  $('spModels').value = mdAll.map(m => m.id).join('\n');
+  toast('已填入 ' + mdAll.length + ' 个模型');
+}
+
+/* ── 模型选择器（测速页的可搜索下拉）─────────────────────────────────
+   为什么不直接用 <datalist>：它不能搜中文展示名、不能显示倍率/通道，点选后还会把
+   输入框整段替换成模型名——而这里要的是「选一个就往测试列表里加一个」，连选五个
+   不用回头再打一遍字。也不引第三方组件：整个面板零依赖，为这一个控件加个库不值。 */
+let spPickRows = [], spPickIdx = 0;
+
+function spPickFilter(q) {
+  const kw = String(q || '').trim().toLowerCase();
+  const out = [];
+  for (const m of mdAll) {
+    const id = String(m.id || '');
+    const nm = String(m.name || '');
+    if (kw && id.toLowerCase().indexOf(kw) < 0 && nm.toLowerCase().indexOf(kw) < 0) continue;
+    out.push(m);
+    if (out.length >= 80) break;   // 55 个模型本来就一屏能滚完，80 只是上界
+  }
+  return out;
+}
+
+// spPickPaint 只重画列表，不动输入框：输入框是用户正在打字的地方。
+function spPickPaint() {
+  const box = $('spPickList');
+  if (!spPickRows.length) {
+    box.innerHTML = '<div class="pick-empty">没有匹配的模型' +
+      (mdAll.length ? '' : '（列表还没加载）') + '</div>';
+  } else {
+    box.innerHTML = spPickRows.map((m, i) =>
+      '<div class="pick-item' + (i === spPickIdx ? ' on' : '') + '" data-pick="' + esc(m.id) + '">' +
+        '<span class="id">' + esc(m.id) + '</span>' +
+        '<span class="meta">' + (m.credit_rate != null ? m.credit_rate.toFixed(2) + '×' : '—') + '</span>' +
+      '</div>').join('');
+  }
+  box.hidden = false;
+}
+
+async function spPickShow() {
+  if (!mdAll.length) await loadModels();   // 懒加载：与「填入列表中的模型」共用一次响应
+  spPickRows = spPickFilter($('spPick').value);
+  if (spPickIdx >= spPickRows.length) spPickIdx = 0;
+  spPickPaint();
+}
+
+function spPickHide() { $('spPickList').hidden = true; }
+
+function spPickAdd(id) {
+  const cur = $('spModels').value.split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+  if (cur.indexOf(id) >= 0) { toast(id + ' 已在测试列表里'); return; }
+  cur.push(id);
+  $('spModels').value = cur.join('\n');
+  $('spPick').value = '';
+  toast('已加入 ' + id);
+  // 加完就收起：列表留在屏幕上会把下面的 textarea 和「开始测试」压住，
+  // 而且清空查询后它会把 55 个模型全铺开，看着像出了错。再打字会自动重开。
+  spPickHide();
+}
+
 
 /* ── 时间范围控件 + 请求记录（抄自 WorkBuddy 面板，逐字对齐）───────────────────
    搬的是整块：请求记录卡（指标行 + 筛选栏 + 10 列表）+ 时间范围控件。两仓的 CSS 同源
@@ -1250,7 +1511,7 @@ async function loadUsage(quiet) {
 const CFG_MAP = {
   // 服务
   listen: ['listen'], auth_dir: ['auth_dir'], state_file: ['state_file'],
-  // 排程（整段改动需重启）
+  // 排程（时点/开关/余额周期全部热生效）
   checkin_hours: ['schedule', 'checkin_hours'], keepalive_hours: ['schedule', 'keepalive_hours'],
   checkin_enabled: ['schedule', 'checkin_enabled'], keepalive_enabled: ['schedule', 'keepalive_enabled'],
   balance_refresh_enabled: ['schedule', 'balance_refresh_enabled'],
@@ -1270,13 +1531,14 @@ const CFG_MAP = {
   // 会话粘性 / 提示词 / 上游
   session_sticky_enabled: ['session_sticky', 'enabled'], session_sticky_ttl: ['session_sticky', 'ttl'],
   session_sticky_gc_interval: ['session_sticky', 'gc_interval'],
-  prompt_mode: ['prompt', 'mode'], prompt_file: ['prompt', 'file'],
+  prompt_mode: ['prompt', 'mode'], prompt_text: ['prompt', 'text'],
   default_model: ['default_model'], timeout_seconds: ['upstream', 'timeout_seconds'],
   api_key: ['api_key'],
   header_timeout_seconds: ['upstream', 'header_timeout_seconds'],
   idle_timeout_seconds: ['upstream', 'idle_timeout_seconds'],
   user_agent: ['upstream', 'user_agent'], client_version: ['upstream', 'client_version'],
-  // 域名自动跟进 / 基址钉死 / Max 出站面（host_discovery* 改了需重启，见 RestartFields）
+  client_id: ['upstream', 'client_id'],
+  // 域名自动跟进 / 基址钉死 / Max 出站面（全部热生效，保存即改）
   host_discovery: ['upstream', 'host_discovery'], host_discovery_hours: ['upstream', 'host_discovery_hours'],
   agent_host: ['upstream', 'agent_host'], agent_host_intl: ['upstream', 'agent_host_intl'],
   max_function: ['upstream', 'max_function'],
@@ -1303,6 +1565,16 @@ const DURATION_FIELDS = ['plan_credit', 'soft_rate', 'soft_rate_max', 'breaker_c
   'breaker_cooldown_max', 'degrade_cooldown', 'degrade_cooldown_max',
   'session_sticky_ttl', 'session_sticky_gc_interval', 'expiring_soon'];
 const DURATION_TIP = '格式应为 Go 时长：30m / 2h / 600s / 1h30m';
+// promptCount 提示词正文字数提示：空着说明会回落到内置默认，有内容时报字数。
+// 用 Array.from 数，中文按字算而不是按 UTF-16 码元算。
+function promptCount() {
+  const ta = $('cfgForm').elements['prompt_text'];
+  const el = $('promptCount');
+  if (!ta || !el) return;
+  const n = Array.from(ta.value.trim()).length;
+  el.textContent = n ? n + ' 字' : '留空 = 内置默认';
+}
+
 function markDurationFields() {
   for (const name of DURATION_FIELDS) {
     const el = $('cfgForm').elements[name];
@@ -1330,6 +1602,7 @@ async function loadConfig() {
       else el.value = v == null ? '' : v;
     }
     markDurationFields();
+    promptCount();
     $('cfgNote').textContent = '';
   } catch (e) { toast('读取配置失败：' + e.message, 'err'); }
 }
@@ -1345,6 +1618,9 @@ function collectConfig() {
     const raw = el.value.trim();
     // api_key 例外：空也要提交（清空 = 关鉴权）；其他字段留空表示"沿用现值"。
     if (name === 'api_key') { put(cfgLoaded, path, raw); continue; }
+    // prompt_text 同理：清空要能真的存成空串，否则 normalizePrompt 看不到「空」，
+    // 用户想退回内置默认时怎么删都删不掉。
+    if (name === 'prompt_text') { put(cfgLoaded, path, raw); continue; }
     if (raw === '') continue;                       // 空 = 沿用现值
     if (ARRAY_FIELDS.includes(name)) {
       put(cfgLoaded, path, raw.split(/[,，\s]+/).filter(Boolean).map(Number));
@@ -1724,33 +2000,73 @@ async function loadPackages() {
   }
 }
 
-/* ── 添加账号（不轮询：贴回调地址换票）────────────────────────────── */
-// 地区：链接按地区切域（国内 www.trae.cn / 国际 www.trae.ai）。回调自带 OAuth host，
-// 所以换票那步不用再选一次——面板按 host 自动落 domain/apiHost。
+/* ── 添加账号（凭证直加：Token 是主凭证，不换票）───────────────────── */
+// 与参考项目 src/auth.py:1760 add_account 同一口径：粘一串 cloudIdeJwt 就能落盘进池，
+// refreshToken 有就存、没有也照加。原来这里只有「换票」一条路（login/refresh 拿 RT 去
+// ExchangeToken），那批 refreshToken 早已轮换失效的号因此一个都加不进来——所以换成直加。
 let addRealm = 'cn';
-let addTab = 'browser';
+let addTab = 'token';
 
-// switchAddTab 主按钮跟着 tab 走：一屏只有一个「加入」，避免两个并列主 CTA 抢焦点。
-function switchAddTab(tab) {
-  document.querySelectorAll('#addTabs .tab').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
-  $('addTabBrowser').hidden = tab !== 'browser';
-  $('addTabToken').hidden = tab !== 'token';
-  $('btnAddFinish').hidden = tab !== 'browser' || !loginID;
-  $('btnRefreshLogin').hidden = tab !== 'token';
+// syncAddBtn 一屏只有一个主按钮，文案/可用性跟着 tab 与当前状态走：
+// token=加入账号；browser=用回调加入（要先拿到 loginID）；import=开始导入（要先解析出账号）。
+function syncAddBtn() {
+  const btn = $('btnAddFinish');
+  const hint = $('addFootHint');
+  if (addTab === 'token') {
+    btn.textContent = '加入账号';
+    btn.disabled = false;
+    if (hint) hint.textContent = '粘贴 Token 即可加入，无需换票';
+  } else if (addTab === 'browser') {
+    btn.textContent = '用回调加入';
+    btn.disabled = !loginID;
+    if (hint) hint.textContent = loginID ? '拿到回调链接后贴进来，同样不换票' : '正在取授权链接…';
+  } else {
+    btn.textContent = impParsing ? '解析中…' : '开始导入';
+    btn.disabled = impParsing || impCount === 0;
+    if (hint) hint.textContent = impCount ? impCount + ' 个账号待确认导入' : '支持四种备份格式，可多选文件或直接粘贴';
+  }
 }
 
-function openAdd() {
+function switchAddTab(tab) {
+  addTab = tab;
+  document.querySelectorAll('#addTabs .tab').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+  $('addTabToken').hidden = tab !== 'token';
+  $('addTabBrowser').hidden = tab !== 'browser';
+  $('addTabImport').hidden = tab !== 'import';
+  syncAddBtn();
+  // 浏览器授权那条要先拿到授权链接（loginID）才有得提交；导入面板先绑好拖放。
+  if (tab === 'browser') startBrowserLogin();
+  if (tab === 'import') bindImportDrop();
+}
+
+// openAdd(tab) 带 tab 参数：加号菜单/「导入凭证」按钮直接落在对应 tab，
+// 不用先加号再切页。导入 tab 还要把上一次的预览清掉。
+function openAdd(tab) {
   loginID = '';
-  addTab = 'browser';
-  switchAddTab(addTab);
+  $('addToken').value = '';
+  $('addRefreshToken').value = '';
+  $('addUserId').value = '';
+  $('addLabel').value = '';
+  $('callback').value = '';
+  $('addErr').hidden = true;
+  $('addUrl').textContent = '';
+  $('btnCopyUrl').hidden = true;
+  $('btnOpenUrl').hidden = true;
+  $('addLoad').hidden = true;
+  $('addReady').hidden = true;
+  resetImport();
+  switchAddTab(tab === 'import' ? 'import' : 'token');
+  $('addVeil').classList.add('on');
+  if (addTab === 'token') $('addToken').focus();
+}
+
+// startBrowserLogin 懒加载：只有切到「浏览器授权」tab 才去要授权链接，
+// 走凭证直加的人不必吃一次无谓的上游请求（失败还会顶一条报错出来）。
+function startBrowserLogin() {
+  if (loginID) return;
   $('addLoad').hidden = false;
   $('addReady').hidden = true;
   $('addErr').hidden = true;
-  $('btnCopyUrl').hidden = true;
-  $('btnOpenUrl').hidden = true;
-  $('callback').value = '';
-  $('addRefreshToken').value = '';
-  $('addVeil').classList.add('on');
   api('login/start', { method: 'POST', body: JSON.stringify({ realm: addRealm }) }).then(d => {
     loginID = d.id;
     $('addUrl').textContent = d.url;
@@ -1767,38 +2083,57 @@ function openAdd() {
   });
 }
 
-// refreshToken 直登：把一条 refreshToken 直接换成凭证（后端复用换票→取信息→落盘的同一路）。
-async function refreshLogin() {
-  const rt = $('addRefreshToken').value.trim();
-  if (!rt) { toast('先填一条 refreshToken', 'err'); return; }
-  const btn = $('btnRefreshLogin');
+function addErr(msg) {
+  $('addErr').hidden = false;
+  $('addErr').textContent = msg;
+}
+
+function addDone(d) {
+  // 加完立刻关弹窗：成功提示交给 toast（弹窗关了也看得见），省一次「关闭」点击。
+  toast('已加入：' + (d.nickname || d.uid), 'ok');
+  $('addVeil').classList.remove('on');
+  loadOverview(true);
+}
+
+// addByToken 凭证直加：一条 POST /panel/api/accounts/add，后端落盘 + 进池，全程不换票。
+async function addByToken() {
+  const token = $('addToken').value.trim();
+  if (!token) { toast('先粘贴 Token（cloudIdeJwt，eyJ 开头的那一长串）', 'err'); $('addToken').focus(); return; }
+  const btn = $('btnAddFinish');
   btn.disabled = true;
   try {
-    const d = await api('login/refresh', { method: 'POST', body: JSON.stringify({ refresh_token: rt, realm: addRealm }) });
-    toast('已加入：' + (d.nickname || d.uid), 'ok');
-    $('addVeil').classList.remove('on');
-    loadOverview(true);
+    const d = await api('accounts/add', {
+      method: 'POST',
+      body: JSON.stringify({
+        token,
+        refreshToken: $('addRefreshToken').value.trim(),
+        userId: $('addUserId').value.trim(),
+        clientId: $('addClientId').value.trim(),
+        label: $('addLabel').value.trim(),
+        realm: addRealm,
+      }),
+    });
+    addDone(d);
   } catch (e) {
-    $('addErr').hidden = false;
-    $('addErr').textContent = e.message;
+    addErr(e.message);
   } finally { btn.disabled = false; }
 }
 
+// finishAdd 浏览器授权收尾：把回调里的 userJwt.Token 交上去，后端同样直接落盘（不换票）。
 async function finishAdd() {
+  if (!loginID) { addErr('授权链接还没拿到，稍等或重开弹窗'); return; }
+  const cb = $('callback').value.trim();
+  if (!cb) { toast('先粘贴登录后的回调地址', 'err'); $('callback').focus(); return; }
   const btn = $('btnAddFinish');
   btn.disabled = true;
   try {
     const d = await api('login/finish', {
       method: 'POST',
-      body: JSON.stringify({ id: loginID, callback: $('callback').value }),
+      body: JSON.stringify({ id: loginID, callback: cb }),
     });
-    // 加完立刻关弹窗：成功提示交给 toast（弹窗关了也看得见），省一次「关闭」点击。
-    toast('已加入：' + (d.nickname || d.uid), 'ok');
-    $('addVeil').classList.remove('on');
-    loadOverview(true);
+    addDone(d);
   } catch (e) {
-    $('addErr').hidden = false;
-    $('addErr').textContent = e.message;
+    addErr(e.message);
   } finally { btn.disabled = false; }
 }
 
@@ -1831,7 +2166,7 @@ function boot() {
     if (view === 'config') loadConfig();
     if (view === 'logs') loadLogs();
   };
-  $('btnAdd').onclick = openAdd;
+  $('btnAdd').onclick = () => openAdd('token');
   // 登出：API-key 门没有服务端半边（withAuth 只是 Bearer 比对，无会话/无 cookie），
   // 所以「登出」就是本浏览器不再保留密钥——清掉 + 重载（重载同时清掉 5s 轮询与已渲染的行）。
   $('btnLogout').onclick = () => {
@@ -1840,21 +2175,37 @@ function boot() {
     location.reload();
   };
   document.querySelectorAll('#addTabs .tab').forEach(b => {
-    b.onclick = () => { addTab = b.dataset.tab; switchAddTab(addTab); };
+    b.onclick = () => switchAddTab(b.dataset.tab);
   });
-  // 换地区就换一条链接，免得拿国内链接登国际号
+  // 换地区只影响「这次往哪儿加」：国内号打 api.trae.cn，国际号打 api-sg-central.trae.ai。
+  // 不要重开弹窗——那会把已经粘进去的 Token 清空（老版本就是这么坑的）。
   document.querySelectorAll('#addVeil input[name="addRealm"]').forEach(r => {
-    r.onchange = () => { addRealm = r.value; openAdd(); };
+    r.onchange = () => {
+      addRealm = r.value;
+      loginID = '';
+      $('addErr').hidden = true;
+      if (addTab === 'browser') startBrowserLogin();
+    };
   });
-  $('btnAddClose').onclick = () => $('addVeil').classList.remove('on');
+  const closeAdd = () => $('addVeil').classList.remove('on');
+  $('btnAddClose').onclick = closeAdd;
+  $('btnAddX').onclick = closeAdd;
   $('btnCopyUrl').onclick = () => {
     if (navigator.clipboard) navigator.clipboard.writeText($('addUrl').textContent).catch(() => {});
   };
   // 新标签页打开：点击是用户手势，弹窗拦截不挡；noopener 不给新页面 window.opener 句柄。
   $('btnOpenUrl').onclick = () => window.open($('addUrl').textContent, '_blank', 'noopener');
-  $('btnAddFinish').onclick = finishAdd;
-  $('btnRefreshLogin').onclick = refreshLogin;
+  // 一个主按钮按 tab 语义走：token=凭证直加，browser=交回调，import=开始导入。
+  $('btnAddFinish').onclick = () => {
+    if (addTab === 'token') addByToken();
+    else if (addTab === 'browser') finishAdd();
+    else runImp();
+  };
   $('callback').addEventListener('keydown', e => { if (e.key === 'Enter') finishAdd(); });
+  // Token 是多行长文本，Enter 要能换行；Ctrl/Cmd+Enter 直接提交。
+  $('addToken').addEventListener('keydown', e => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); addByToken(); }
+  });
   $('btnKey').onclick = submitKey;
   $('keyInput').addEventListener('keydown', e => { if (e.key === 'Enter') submitKey(); });
 
@@ -1922,17 +2273,55 @@ function checkinMsg(rs, accounts) {
     } catch (e) { toast(e.message, 'err'); }
     loadOverview(true);
   };
-  // 导入凭证：粘贴「登录回调链接」或「凭证 JSON」，服务端按首字符分派，与「添加账号」同管线。
-  $('btnImport').onclick = async () => {
-    const txt = prompt('粘贴「登录回调链接」或「凭证 JSON」：');
-    if (!txt || !txt.trim()) return;
-    try {
-      const d = await api('accounts/import', { method: 'POST', body: txt.trim() });
-      toast(d.action === 'skipped_existing_newer'
-        ? '已存在更新的凭证，未覆盖' : '已导入 ' + (d.nickname || d.uid), 'ok');
-    } catch (e) { toast(e.message, 'err'); }
-    loadOverview(true);
+  /* ── 搜索 / 分页 / 多选 / 批量 / 导入导出 ── */
+  // 顶部原来还有个「+▾」的二级菜单（导入 / 导出），两半挤在一个图标位上很难看，已经去掉：
+  // 添加账号就是顶部那一个「添加账号」按钮，导入在账号池工具栏有独立按钮，
+  // 导出是账号池工具栏的「导出」。三条入口各自独立，不需要二级菜单。
+
+
+  $('accQ').oninput = () => { accQ = $('accQ').value; accPage = 1; renderAccounts(accAll); };
+  const pgGo = p => { accPage = p; renderAccounts(accAll); };
+  $('pgFirst').onclick = () => pgGo(1);
+  $('pgPrev').onclick = () => pgGo(accPage - 1);
+  $('pgNext').onclick = () => pgGo(accPage + 1);
+  $('pgLast').onclick = () => pgGo(accPageRows().pages);
+  $('pgSize').onchange = () => {
+    accSize = Number($('pgSize').value) || 20;
+    accPage = 1;
+    renderAccounts(accAll);
   };
+  $('btnExport').onclick = () => exportCreds(accSel.size ? Array.from(accSel) : []);
+  $('accSelAll').onchange = () => {
+    const on = $('accSelAll').checked;
+    for (const a of accPageRows().page) {
+      if (on) accSel.add(String(a.uid)); else accSel.delete(String(a.uid));
+    }
+    renderAccounts(accAll);
+  };
+  $('accBody').addEventListener('change', ev => {
+    const cb = ev.target.closest('input.accag');
+    if (!cb) return;
+    if (cb.checked) accSel.add(String(cb.dataset.u)); else accSel.delete(String(cb.dataset.u));
+    renderSelBar();
+  });
+  $('selBar').addEventListener('click', ev => {
+    const b = ev.target.closest('button[data-b]');
+    if (!b) return;
+    const op = b.dataset.b;
+    if (op === 'clear') { accSel.clear(); renderAccounts(accAll); return; }
+    if (op === 'export') { exportCreds(Array.from(accSel)); return; }
+    const uids = Array.from(accSel);
+    const n = uids.length;
+    const ask = op === 'remove'
+      ? '移除 ' + n + ' 个账号：池状态与 auths/ 下的凭证文件都会删除，且不可恢复。确认移除？'
+      : (op === 'disable' ? '禁用 ' + n + ' 个账号后它们不再参与选号，也不再签到/保活（全下线）。确认？'
+        : (op === 'pause' ? '暂停 ' + n + ' 个账号的选号（签到/保活/领权益照常）？' : ''));
+    runBatch(op, uids, ask);
+  });
+  // 导入已收进「添加账号」弹窗的第三个 tab：工具栏按钮与加号菜单都只是 openAdd('import')。
+  $('btnImport').onclick = () => openAdd('import');
+  // 一键勾选已禁用号：跨页把当前筛选范围内的禁用号全勾上，之后可批量启用/移除。
+  $('btnPickDisabled').onclick = pickDisabled;
   // 签到状态：只读查一次（不领取、不吃额度），结果落在行上的「今日已签/未签」标记里。
   $('btnCheckinState').onclick = async () => {
     const b = $('btnCheckinState');
@@ -2003,12 +2392,64 @@ function checkinMsg(rs, accounts) {
     clearTimeout(mdQTimer);
     mdQTimer = setTimeout(() => { mdFilter.q = $('mdQ').value.trim(); renderModels(); }, 120);
   });
-  for (const [id, key] of [['mdRealm', 'realm'], ['mdFn', 'fn'], ['mdSort', 'sort']]) {
+  // mdFn 下拉已取消：通道变成了列，再留一个通道筛选会给出「筛完只剩一列还空着」的怪状态。
+  for (const [id, key] of [['mdRealm', 'realm'], ['mdSort', 'sort']]) {
     const el = $(id);
     if (!el) continue;
     el.onchange = () => { mdFilter[key] = el.value; renderModels(); };
   }
   $('mdReset').onclick = resetModelFilter;
+
+  // 模型测速：串行跑，跑的过程中按钮禁用（并发测速会互相抢账号，数据没意义）。
+  $('spRun').onclick = runSpeedTest;
+  $('spFillModels').onclick = spFillFromModels;
+
+  // 模型卡片：点一下就把模型名拿走。用委托而不是给每张卡片绑 onclick——
+  // 列表每次筛选都整块重渲染，绑在元素上的处理器会被一起丢掉。
+  $('mdCols').addEventListener('click', (e) => {
+    const el = e.target.closest('[data-copy]');
+    if (el) copyText(el.dataset.copy);
+  });
+
+  // 测速页的模型选择器
+  $('spPick').addEventListener('focus', () => { spPickShow(); });
+  $('spPick').addEventListener('input', () => {
+    spPickIdx = 0;
+    spPickRows = spPickFilter($('spPick').value);
+    spPickPaint();
+  });
+  $('spPick').addEventListener('keydown', (e) => {
+    if ($('spPickList').hidden) { spPickShow(); return; }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (spPickRows.length) {
+        spPickIdx = (spPickIdx + 1) % spPickRows.length;
+        spPickPaint();
+      }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (spPickRows.length) {
+        spPickIdx = (spPickIdx - 1 + spPickRows.length) % spPickRows.length;
+        spPickPaint();
+      }
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const m = spPickRows[spPickIdx];
+      if (m) spPickAdd(m.id);
+    } else if (e.key === 'Escape' || e.key === 'Tab') {
+      spPickHide();
+    }
+  });
+  $('spPickList').addEventListener('mousedown', (e) => {
+    // mousedown 而不是 click：click 触发前输入框会先 blur，某些浏览器里列表已经被关掉。
+    const el = e.target.closest('[data-pick]');
+    if (!el) return;
+    e.preventDefault();
+    spPickAdd(el.dataset.pick);
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.pick')) spPickHide();
+  });
 
   $('btnPk').onclick = loadPackages;
   // 到期提醒的「其余 N 个账号」折叠：委托式（行是渲染时生成的，绑在 tbody 上不会丢）。
@@ -2075,7 +2516,18 @@ function checkinMsg(rs, accounts) {
 
   $('cfgForm').addEventListener('input', ev => {
     if (DURATION_FIELDS.includes(ev.target.name)) markDurationFields();
+    if (ev.target.name === 'prompt_text') promptCount();
   });
+  // 填入内置默认：正文直接写进文本框，用户改完再保存（不再要求先放文件到服务器上）。
+  $('promptDefault').onclick = async () => {
+    const ta = $('cfgForm').elements['prompt_text'];
+    try {
+      const d = await api('prompt/default');
+      ta.value = d.text || '';
+      promptCount();
+      toast('已填入内置默认提示词，记得保存', 'ok');
+    } catch (e) { toast('取内置提示词失败：' + e.message, 'err'); }
+  };
   $('btnCfgReload').onclick = loadConfig;
   $('cfgForm').addEventListener('submit', async ev => {
     ev.preventDefault();
@@ -2090,8 +2542,9 @@ function checkinMsg(rs, accounts) {
       // 密钥改了：本页立刻换上新的，否则下一次轮询就 401 把钥匙门弹出来。
       const nk = cfgLoaded.api_key || '';
       if (nk !== storedKey()) saveKey(nk);
+      // 后端已没有「需重启」的字段（RestartFields 已删除），这里只剩成功提示。
       const f = d.restart_required || [];
-      $('cfgNote').textContent = f.length ? ('已保存。重启后生效：' + f.join('、')) : '已保存，全部字段已热生效。';
+      $('cfgNote').textContent = f.length ? ('已保存。需重启后生效：' + f.join('、')) : '已保存，全部字段已即时生效。';
       toast('配置已保存', 'ok');
     } catch (e) { toast('保存失败：' + e.message, 'err'); }
     finally { btn.disabled = false; }
@@ -2104,6 +2557,358 @@ function checkinMsg(rs, accounts) {
   api('overview').then(() => start()).catch(e => {
     if (!String(e.message).includes('密钥')) toast(e.message, 'err');
   });
+}
+
+/* ── 账号池：分页 / 多选 / 批量 / 凭证导入导出 ─────────────────────
+   overview 一次就返回全量账号（不走服务端分页），所以分页、搜索、多选全在这层做：
+   每 5 秒轮询重绘 tbody 时，选中集合 accSel 与页码 accPage 都留在模块级，不会被刷掉。 */
+let accAll = [];        // 最近一次 overview 的账号全量
+let accPage = 1;        // 当前页（1 起）
+let accSize = 20;       // 每页条数
+let accQ = '';          // 账号池搜索词
+const accSel = new Set(); // 选中的 uid（跨页、跨轮询保持）
+const IMP_LIMIT = 50;   // 一次最多导入的文件数（服务端同限）
+
+function accMatched() {
+  const q = accQ.trim().toLowerCase();
+  if (!q) return accAll;
+  return accAll.filter(a =>
+    (String(a.nickname || '') + ' ' + a.uid + ' ' + (a.realm || '')).toLowerCase().includes(q));
+}
+
+// 页码收敛到合法区间后返回本页切片。渲染、分页器、全选框都走这一份计算，避免三处各算一次。
+function accPageRows() {
+  const rows = accMatched();
+  const pages = Math.max(1, Math.ceil(rows.length / accSize));
+  if (accPage > pages) accPage = pages;
+  if (accPage < 1) accPage = 1;
+  const begin = (accPage - 1) * accSize;
+  return { rows: rows, pages: pages, begin: begin, page: rows.slice(begin, begin + accSize) };
+}
+
+function renderPager() {
+  const r = accPageRows();
+  $('pgInfo').textContent = accPage + ' / ' + r.pages;
+  $('pgTotal').textContent = r.rows.length
+    ? '共 ' + r.rows.length + ' 个' + (r.rows.length !== accAll.length ? '（筛自 ' + accAll.length + '）' : '')
+    : '无账号';
+  $('pgFirst').disabled = accPage <= 1;
+  $('pgPrev').disabled = accPage <= 1;
+  $('pgNext').disabled = accPage >= r.pages;
+  $('pgLast').disabled = accPage >= r.pages;
+}
+
+// pickDisabled 一键勾选已禁用号：跨页、按当前搜索范围取，先清空旧选择再勾，
+// 免得把之前零散选中的号一起带进批量「启用/移除」。
+function pickDisabled() {
+  const off = accMatched().filter(a => a.disabled).map(a => String(a.uid));
+  if (!off.length) { toast('当前范围内没有已禁用的账号', 'err'); return; }
+  accSel.clear();
+  for (const u of off) accSel.add(u);
+  renderAccounts(accAll);
+  toast('已勾选 ' + off.length + ' 个禁用账号', 'ok');
+}
+
+function renderSelBar() {
+  $('selBar').hidden = accSel.size === 0;
+  $('selCount').textContent = '已选 ' + accSel.size + ' 个';
+  const page = accPageRows().page;
+  const box = $('accSelAll');
+  const hit = page.filter(a => accSel.has(String(a.uid))).length;
+  box.checked = page.length > 0 && hit === page.length;
+  box.indeterminate = hit > 0 && hit < page.length;
+}
+
+const BATCH_LABEL = {
+  checkin: '签到', balance: '刷新额度', refresh: '刷 token', 'rotate-device': '换指纹',
+  pause: '暂停选号', unpause: '恢复选号', 'clear-cooldown': '解除冷却',
+  disable: '禁用', enable: '启用', remove: '移除',
+};
+
+let batchBusy = false;   // 一批没跑完不许再点（服务端串行，重入只会排队乱序）
+
+// 批量动作走 POST accounts/batch。客户端按 10 个一组分片：一个请求里串行换票太久会
+// 让按钮看起来「没反应」，分片后既能报进度，单个请求也不会长到被中间层切掉。
+async function runBatch(op, uids, ask) {
+  if (!uids.length) { toast('先选中账号', 'err'); return; }
+  if (batchBusy) { toast('上一批还在跑，稍等', 'err'); return; }
+  if (ask && !confirm(ask)) return;
+  const lb = BATCH_LABEL[op] || op;
+  const CH = 10;
+  let succ = 0, failed = 0;
+  const bad = [];
+  batchBusy = true;
+  $('selBar').querySelectorAll('button[data-b]').forEach(b => { b.disabled = true; });
+  try {
+    for (let i = 0; i < uids.length; i += CH) {
+      const part = uids.slice(i, i + CH);
+      if (uids.length > CH) toast(lb + '：' + Math.min(i + CH, uids.length) + ' / ' + uids.length, 'ok');
+      const d = await api('accounts/batch', { method: 'POST', body: JSON.stringify({ op: op, uids: part }) });
+      succ += d.succ || 0;
+      failed += d.failed || 0;
+      for (const r of (d.results || [])) if (!r.ok) bad.push(r);
+    }
+    if (failed) {
+      const head = bad.slice(0, 3).map(r => r.uid + '：' + (r.error || '失败')).join('；');
+      toast(lb + '：成功 ' + succ + ' / 失败 ' + failed + '（' + head + (bad.length > 3 ? ' …' : '') + '）', 'err');
+    } else {
+      toast(lb + '完成：' + succ + ' 个', 'ok');
+    }
+  } catch (e) {
+    toast(lb + '中途中止（已成功 ' + succ + '）：' + e.message, 'err');
+  } finally {
+    batchBusy = false;
+    $('selBar').querySelectorAll('button[data-b]').forEach(b => { b.disabled = false; });
+    loadOverview(true);
+  }
+}
+
+function saveBlob(name, text) {
+  const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+// 导出拿的是服务端原始响应（要 Content-Disposition 里的文件名），所以不走 api()。
+async function exportCreds(uids) {
+  const fmt = $('expFmt').value || 'pool';
+  const h = {};
+  const k = storedKey();
+  if (k) h['Authorization'] = 'Bearer ' + k;
+  const q = '?format=' + encodeURIComponent(fmt) +
+    (uids && uids.length ? '&uids=' + encodeURIComponent(uids.join(',')) : '');
+  let r;
+  try { r = await fetch('/panel/api/accounts/export' + q, { headers: h }); }
+  catch (e) { toast('导出失败：' + e.message, 'err'); return; }
+  if (r.status === 401) { openKey(); toast('密钥无效或未填写', 'err'); return; }
+  if (!r.ok) {
+    const d = await r.json().catch(() => ({}));
+    toast(d.error || ('导出失败 HTTP ' + r.status), 'err');
+    return;
+  }
+  const text = await r.text();
+  const m = /filename="([^"]+)"/.exec(r.headers.get('Content-Disposition') || '');
+  saveBlob(m ? m[1] : ('trae-accounts-' + fmt + '.json'), text);
+  let n = 0;
+  try { n = (JSON.parse(text).accounts || []).length; } catch (e) {}
+  toast('已导出 ' + (n || 0) + ' 个账号（' + fmt + '）', 'ok');
+}
+
+/* 导入（「添加账号」的第三个 tab）：选文件/粘贴即自动解析预览（不落盘），
+   主按钮「开始导入」再走后台作业逐条落盘。加号菜单与工具栏「导入凭证」都只是 openAdd('import')。 */
+let impJobTimer = null;
+let impSeq = 0;          // 解析请求序号：连着选两次文件时只认最后一次的结果
+let impCount = 0;        // 解析出的账号数（0 时主按钮禁用）
+let impParsing = false;
+let impDebounce = null;  // 粘贴输入的防抖计时器
+
+// 只说「四种格式」，不列文件名：用户手上是哪种自己清楚，列一长串反而看不清重点。
+const IMP_HINT = '支持四种凭证备份格式，可多选文件；选好就自动解析';
+
+function impShowFiles() {
+  const fs = $('impFiles').files;
+  const n = fs ? fs.length : 0;
+  $('impFilesInfo').textContent = n
+    ? '已选 ' + n + ' 个文件：' + Array.from(fs).slice(0, 4).map((f) => f.name).join('、') + (n > 4 ? ' …' : '')
+    : IMP_HINT;
+}
+
+// 拖放区：点一下开选择框，拖文件进来直接填进 input（Chromium 允许直接赋 files）。
+// 选/拖完立刻 autoParse —— 不再有「解析预览」这一下点击。
+function bindImportDrop() {
+  const zone = $('impZone');
+  const input = $('impFiles');
+  if (!zone || !input || zone.dataset.bound) {
+    return;
+  }
+  zone.dataset.bound = '1';
+  zone.onclick = () => input.click();
+  zone.onkeydown = (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      input.click();
+    }
+  };
+  input.onchange = () => { impShowFiles(); parseImp(); };
+  zone.ondragover = (e) => {
+    e.preventDefault();
+    zone.classList.add('over');
+  };
+  zone.ondragleave = () => zone.classList.remove('over');
+  zone.ondrop = (e) => {
+    e.preventDefault();
+    zone.classList.remove('over');
+    const files = e.dataTransfer && e.dataTransfer.files;
+    if (!files || !files.length) {
+      return;
+    }
+    try {
+      input.files = files;
+    } catch (_) {
+      return;
+    }
+    impShowFiles();
+    parseImp();
+  };
+  // 粘贴走防抖：边打字边解析会把每个中间态都送上去，500ms 静默后再解析一次。
+  $('impPaste').oninput = () => {
+    if (impDebounce) clearTimeout(impDebounce);
+    impDebounce = setTimeout(() => { impDebounce = null; parseImp(); }, 500);
+  };
+}
+
+// resetImport 打开弹窗时清场：文件、粘贴、预览表、进度、按钮全归零。
+function resetImport() {
+  if (impDebounce) { clearTimeout(impDebounce); impDebounce = null; }
+  impSeq++;
+  impParsing = false;
+  const f = $('impFiles');
+  if (f) f.value = '';
+  if ($('impFilesInfo')) $('impFilesInfo').textContent = IMP_HINT;
+  if ($('impPaste')) $('impPaste').value = '';
+  if ($('impProg')) { $('impProg').hidden = true; $('impBar').style.width = '0%'; }
+  clearImpPreview();
+}
+
+// clearImpPreview 只清预览结果（不动已选文件），解析前与无输入时复用。
+function clearImpPreview() {
+  impCount = 0;
+  $('impSum').hidden = true;
+  $('impSum').innerHTML = '';
+  $('impStat').textContent = '';
+  $('impErr').textContent = '';
+  $('impTable').hidden = true;
+  $('impBody').innerHTML = '';
+  syncAddBtn();
+}
+
+function impStateTag(it) {
+  const st = String(it.state || '');
+  if (st === 'ok') return tag('ok', '已导入');
+  if (st === 'failed') return tag('bad', '失败');
+  if (st === 'skipped') return tag('mute', '跳过');
+  if (st === 'running') return tag('warn', '进行中');
+  return tag('mute', '待导入');
+}
+
+function impRow(it) {
+  const exp = it.expires_at ? new Date(it.expires_at * 1000).toLocaleString() : '—';
+  return '<tr><td class="imp-src">' + esc(it.source || '') + '</td>' +
+    '<td>' + esc(it.nickname || it.name || '—') + '</td>' +
+    '<td class="id">' + esc(it.new_uid || it.uid || '—') + '</td>' +
+    '<td>' + esc(it.realm || 'cn') + '</td>' +
+    '<td>' + (it.has_refresh ? tag('ok', '有') : tag('mute', '无')) + '</td>' +
+    // 设备密钥：refreshToken 与签发它的那台设备绑定，缺密钥的号换票必被拒（20403）。
+    // 这里就显形，别让用户以为导入成功、结果每次签到都失败。
+    '<td>' + (it.has_device_key ? tag('ok', '有') : tag('warn', '无')) + '</td>' +
+    '<td class="num">' + esc(exp) + '</td>' +
+    '<td>' + impStateTag(it) + (it.error ? ' <span class="imp-err">' + esc(it.error) + '</span>' : '') + '</td></tr>';
+}
+
+async function readImpInput() {
+  const out = [];
+  for (const f of Array.from($('impFiles').files || [])) {
+    out.push({ name: f.name, text: await f.text() });
+  }
+  const pasted = $('impPaste').value.trim();
+  if (pasted) out.push({ name: '粘贴内容', text: pasted });
+  return out;
+}
+
+// parseImp 自动解析：文件一选好、粘贴一停手就跑。只做预览，不落盘。
+async function parseImp() {
+  const files = await readImpInput();
+  if (!files.length) { clearImpPreview(); return; }
+  if (files.length > IMP_LIMIT) { toast('一次最多 ' + IMP_LIMIT + ' 个文件', 'err'); return; }
+  const seq = ++impSeq;
+  impParsing = true;
+  $('impErr').textContent = '';
+  $('impStat').textContent = '解析中…';
+  syncAddBtn();
+  try {
+    const d = await api('accounts/import/parse', { method: 'POST', body: JSON.stringify({ files: files }) });
+    if (seq !== impSeq) return;              // 有更新的一次解析在跑，这份旧结果直接丢
+    const items = d.items || [];
+    const skip = d.skipped || [], errs = d.errors || [];
+    $('impBody').innerHTML = items.map(impRow).join('');
+    $('impTable').hidden = items.length === 0;
+    const parts = ['解析到 ' + items.length + ' 个账号'];
+    if (skip.length) parts.push('跳过 ' + skip.length);
+    if (errs.length) parts.push('无法解析 ' + errs.length + ' 个文件');
+    $('impStat').textContent = parts.join(' · ');
+    $('impSum').hidden = false;
+    // 缺设备密钥的号换票必被上游拒（20403）：先在这儿说清楚，别等导入完一排红色失败。
+    const noKey = items.filter((it) => !it.has_device_key).length;
+    $('impSum').innerHTML = '<div>' + esc(parts.join(' · ')) + '</div>' +
+      (skip.length ? '<div class="hint">跳过：' + esc(skip.slice(0, 8).join('、')) + (skip.length > 8 ? ' …' : '') + '</div>' : '') +
+      (noKey ? '<div class="hint imp-warn">其中 ' + noKey + ' 条没带原机设备密钥（deviceKeys）——Token 照样能用（加号/签到/积分都不看它），只是日后拿这些 refreshToken 去换票会被上游拒（20403）。' +
+        '要救它们只能用装着该号的 Trae CN 客户端导出带密钥的凭据，或者重新登录。</div>' : '') +
+      (errs.length ? '<div class="hint imp-err">错误：' + esc(errs.slice(0, 8).join('、')) + (errs.length > 8 ? ' …' : '') + '</div>' : '');
+    impCount = items.length;
+    if (!items.length) toast('没有解析出任何凭证', 'err');
+  } catch (e) {
+    if (seq !== impSeq) return;
+    impCount = 0;
+    $('impStat').textContent = '';
+    $('impErr').textContent = '解析失败：' + e.message;
+  } finally {
+    if (seq === impSeq) { impParsing = false; syncAddBtn(); }
+  }
+}
+
+async function runImp() {
+  const files = await readImpInput();
+  if (!files.length) { toast('先选文件或粘贴内容', 'err'); return; }
+  if (files.length > IMP_LIMIT) { toast('一次最多 ' + IMP_LIMIT + ' 个文件', 'err'); return; }
+  const b = $('btnAddFinish');
+  b.disabled = true;
+  $('impErr').textContent = '';
+  $('impStat').textContent = '正在建立导入作业…';
+  try {
+    const d = await api('accounts/import/run', { method: 'POST', body: JSON.stringify({ files: files }) });
+    $('impProg').hidden = false;
+    $('impBar').style.width = '0%';
+    impPoll(d.id);
+  } catch (e) {
+    toast('导入失败：' + e.message, 'err');
+    $('impStat').textContent = '';
+    syncAddBtn();
+  }
+}
+
+// 作业进度：服务端串行换票（每个号一次上游往返），1.2 秒一拉足够，结束即停表。
+function impPoll(id) {
+  if (impJobTimer) { clearInterval(impJobTimer); impJobTimer = null; }
+  const tick = async () => {
+    let d;
+    try { d = await api('import_jobs/' + encodeURIComponent(id)); }
+    catch (e) {
+      clearInterval(impJobTimer); impJobTimer = null;
+      $('impStat').textContent = '作业查询失败：' + e.message;
+      syncAddBtn();
+      return;
+    }
+    const items = d.items || [];
+    $('impBody').innerHTML = items.map(impRow).join('');
+    $('impTable').hidden = items.length === 0;
+    $('impBar').style.width = (d.total ? Math.round(d.done / d.total * 100) : 0) + '%';
+    const parts = [d.done + ' / ' + d.total, '成功 ' + (d.imported || 0)];
+    if (d.skipped) parts.push('跳过 ' + d.skipped);
+    if (d.failed) parts.push('失败 ' + d.failed);
+    $('impStat').textContent = (d.running ? '导入中… ' : '已结束 ') + parts.join(' · ');
+    if (!d.running) {
+      clearInterval(impJobTimer); impJobTimer = null;
+      toast('导入完成：成功 ' + (d.imported || 0) +
+        (d.failed ? '，失败 ' + d.failed : '') + (d.skipped ? '，跳过 ' + d.skipped : ''),
+        d.failed ? 'err' : 'ok');
+      loadOverview(true);
+    }
+  };
+  tick();
+  impJobTimer = setInterval(tick, 1200);
 }
 
 document.addEventListener('DOMContentLoaded', boot);

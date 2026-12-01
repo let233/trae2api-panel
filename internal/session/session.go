@@ -45,6 +45,9 @@ type Router struct {
 	stopOnce sync.Once
 	stop     chan struct{}
 	done     chan struct{}
+
+	// reconfig 配置热改信号：GC 周期换了就重建 ticker，不用重启。
+	reconfig chan struct{}
 }
 
 // New 构建并启动 GC（Enabled 为 false 时 Resolve 恒不命中，GC 仍跑，开销可忽略）。
@@ -60,18 +63,27 @@ func New(cfg Config) *Router {
 		bindings: map[string]entry{},
 		stop:     make(chan struct{}),
 		done:     make(chan struct{}),
+		reconfig: make(chan struct{}, 1),
 	}
 	go r.gcLoop()
 	return r
 }
 
-// Apply 热改开关与 TTL（GC 周期改动需重启，见 RestartFields）。
+// Apply 热改开关、TTL 与 GC 周期。面板保存配置后直接调，无需重启：
+// GC 周期换了会给 gcLoop 发信号，让它重建 ticker。
 func (r *Router) Apply(cfg Config) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.cfg.Enabled = cfg.Enabled
 	if cfg.TTL > 0 {
 		r.cfg.TTL = cfg.TTL
+	}
+	if cfg.GCInterval > 0 {
+		r.cfg.GCInterval = cfg.GCInterval
+	}
+	r.mu.Unlock()
+	select {
+	case r.reconfig <- struct{}{}:
+	default:
 	}
 }
 
@@ -90,16 +102,43 @@ func (r *Router) Stop() {
 
 func (r *Router) gcLoop() {
 	defer close(r.done)
-	t := time.NewTicker(r.cfg.GCInterval)
-	defer t.Stop()
+	var ticker *time.Ticker
+	var ch <-chan time.Time
+	defer func() {
+		if ticker != nil {
+			ticker.Stop()
+		}
+	}()
+	if d := r.gcInterval(); d > 0 {
+		ticker = time.NewTicker(d)
+		ch = ticker.C
+	}
 	for {
 		select {
 		case <-r.stop:
 			return
-		case <-t.C:
+		case <-r.reconfig:
+			if ticker != nil {
+				ticker.Stop()
+				ticker = nil
+			}
+			if d := r.gcInterval(); d > 0 {
+				ticker = time.NewTicker(d)
+				ch = ticker.C
+			} else {
+				ch = nil
+			}
+		case <-ch:
 			r.GC()
 		}
 	}
+}
+
+// gcInterval 当前 GC 周期（<=0 时不 GC）。
+func (r *Router) gcInterval() time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cfg.GCInterval
 }
 
 // GC 清理过期绑定，返回清理条数。

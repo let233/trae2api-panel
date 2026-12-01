@@ -88,7 +88,7 @@ func TestEnvOverride(t *testing.T) {
 	}
 }
 
-func TestParseBodyTakesSubmittedKeyAndMarksRestart(t *testing.T) {
+func TestParseBodyTakesSubmittedKeyAndHotFields(t *testing.T) {
 	base := Default()
 	base.APIKey = "secret-key"
 	next, err := ParseBody(base, []byte(`{"api_key":"panel-key","listen":":9999","default_model":"kimi-k2.6","schedule":{"checkin_hours":[7]},"upstream":{"timeout_seconds":30}}`))
@@ -98,9 +98,6 @@ func TestParseBodyTakesSubmittedKeyAndMarksRestart(t *testing.T) {
 	if next.APIKey != "panel-key" || next.DefaultModel != "kimi-k2.6" ||
 		!slices.Equal(next.Schedule.CheckinHours, []int{7}) || next.Upstream.TimeoutSeconds != 30 {
 		t.Fatalf("%+v", next)
-	}
-	if got := strings.Join(RestartFields(base, next), ","); got != "listen,schedule.checkin_hours" {
-		t.Fatalf("重启项=%q", got)
 	}
 	if _, err := ParseBody(base, []byte(`{"schedule":{"checkin_hours":[99]}}`)); err == nil {
 		t.Fatal("hour 99 should fail")
@@ -133,23 +130,23 @@ func TestBadDuration(t *testing.T) {
 	}
 }
 
-// 排程时点没有运行时 setter，改了必须报重启——否则面板谎称已生效。
-func TestRestartFieldsReportKeepaliveHours(t *testing.T) {
+// 排程时点现在有运行时 setter（scheduler.Apply），保存即生效，没有「需重启」清单了。
+func TestScheduleFieldsAreHotNoRestartMarker(t *testing.T) {
 	base := Default()
 	next, err := ParseBody(base, []byte(`{"schedule":{"keepalive_hours":[3,15]}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(RestartFields(base, next), ","); got != "schedule.keepalive_hours" {
-		t.Fatalf("got %q", got)
+	if got := next.Schedule.KeepaliveHours; !slices.Equal(got, []int{3, 15}) {
+		t.Fatalf("keepalive_hours=%v", got)
 	}
-	// 同值不报，避免每次保存都挂一条假重启项。
+	// 同值不产生差异，热切分不会空转。
 	same, err := ParseBody(base, []byte(`{"schedule":{"keepalive_hours":[3]}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := RestartFields(base, same); len(got) != 0 {
-		t.Fatalf("same value reported restart: %v", got)
+	if !slices.Equal(same.Schedule.KeepaliveHours, []int{3}) {
+		t.Fatalf("same value changed: %v", same.Schedule.KeepaliveHours)
 	}
 }
 
@@ -273,5 +270,97 @@ func TestBindsAllInterfaces(t *testing.T) {
 		if got := bindsAllInterfaces(tc.addr); got != tc.want {
 			t.Errorf("bindsAllInterfaces(%q)=%v 期望 %v", tc.addr, got, tc.want)
 		}
+	}
+}
+
+// TestNormalizePromptInlineText 提示词正文直接写在配置里：text 优先，file 只是旧配置的兜底，
+// 两者都空则用内置默认。用户改提示词不该要求先往服务器上放文件。
+func TestNormalizePromptInlineText(t *testing.T) {
+	// custom + text：原样成为 PromptText
+	c := Default()
+	c.Prompt.Mode, c.Prompt.Text = "custom", "你是测试助手"
+	if err := c.normalize(); err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if c.PromptText != "你是测试助手" {
+		t.Errorf("PromptText=%q", c.PromptText)
+	}
+
+	// append 同口径
+	c = Default()
+	c.Prompt.Mode, c.Prompt.Text = "append", "追加一句"
+	if err := c.normalize(); err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if c.PromptText != "追加一句" {
+		t.Errorf("append PromptText=%q", c.PromptText)
+	}
+
+	// custom + 空 text + 空 file = 内置默认（非空）
+	c = Default()
+	c.Prompt.Mode, c.Prompt.Text, c.Prompt.File = "custom", "", ""
+	if err := c.normalize(); err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if strings.TrimSpace(c.PromptText) == "" {
+		t.Error("空配置应该回落到内置默认提示词")
+	}
+
+	// passthrough：不解析正文，PromptText 保持空（出站不注入）
+	c = Default()
+	c.Prompt.Mode, c.Prompt.Text = "passthrough", "这段不该生效"
+	if err := c.normalize(); err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if c.PromptText != "" {
+		t.Errorf("passthrough 不该带 PromptText，得到 %q", c.PromptText)
+	}
+
+	// 非法 mode 仍然报错
+	c = Default()
+	c.Prompt.Mode = "bogus"
+	if err := c.normalize(); err == nil {
+		t.Error("非法 mode 应该报错")
+	}
+}
+
+// TestNormalizePromptMigratesFile 老配置只有 prompt.file：读到正文并当场迁进 prompt.text，
+// 这样用户下一次在面板上保存就把正文固化了，不必再维护那个文件。
+func TestNormalizePromptMigratesFile(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "prompt.md")
+	if err := os.WriteFile(p, []byte("来自文件的提示词"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := Default()
+	c.Prompt.Mode, c.Prompt.File = "custom", p
+	if err := c.normalize(); err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if c.PromptText != "来自文件的提示词" {
+		t.Errorf("PromptText=%q", c.PromptText)
+	}
+	if c.Prompt.Text != "来自文件的提示词" {
+		t.Errorf("应该迁移进 prompt.text，得到 %q", c.Prompt.Text)
+	}
+
+	// text 非空时 file 完全不参与（text 优先）
+	c = Default()
+	c.Prompt.Mode, c.Prompt.Text, c.Prompt.File = "custom", "正文优先", p
+	if err := c.normalize(); err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if c.PromptText != "正文优先" {
+		t.Errorf("text 应该优先，得到 %q", c.PromptText)
+	}
+
+	// file 不可读：只有它兜底时才报错
+	c = Default()
+	c.Prompt.Mode, c.Prompt.File = "custom", filepath.Join(dir, "nope.md")
+	if err := c.normalize(); err == nil {
+		t.Error("file 不可读应该报错")
+	}
+	if c.Prompt.Mode != "custom" {
+		t.Errorf("mode 被改动了：%q", c.Prompt.Mode)
 	}
 }

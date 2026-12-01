@@ -401,26 +401,31 @@ func TestChatAllUnavailableReturns503(t *testing.T) {
 	}
 }
 
-func TestChatSessionDeadNeedsThreeStrikes(t *testing.T) {
+func TestChatSessionDeadBansImmediately(t *testing.T) {
+	// 401 是凭证级结论，不是抖动：上游明确说这张票不认了，就该当场下线。
+	// 继续拿它轮询只会每轮多打一次上游、多回一次 503。
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		return 401, `{"code":1001,"msg":"login required"}`, false
 	})
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
 	h := NewHandler(Config{Pool: p, Upstream: up})
-	for i := 1; i <= 3; i++ {
-		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`))
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != 503 {
-			t.Errorf("第 %d 次 code=%d", i, rec.Code)
-		}
-		st, _ := p.Status("u1")
-		if i < 3 && st.Disabled {
-			t.Fatalf("第 %d 次 401 就禁用（一次抖动不该杀号）: %+v", i, st)
-		}
-		if i == 3 && !st.Disabled {
-			t.Errorf("连续 3 次 session 失效仍不禁用: %+v", st)
-		}
+
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 503 {
+		t.Errorf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	st, _ := p.Status("u1")
+	if !st.Disabled {
+		t.Fatalf("401 未立即下线: %+v", st)
+	}
+	if st.Reason == "" {
+		t.Errorf("下线原因未写进状态，面板无提示: %+v", st)
+	}
+	// 下线后不该再被选中：池里只剩这一个号，禁掉后 Pick 必须拿不到人。
+	if got := p.Pick(); got != nil {
+		t.Errorf("已下线账号仍被选中: %+v", got)
 	}
 }
 

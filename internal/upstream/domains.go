@@ -279,32 +279,92 @@ func (c *Client) DiscoverHosts(ctx context.Context) error {
 }
 
 // StartHostDiscovery 后台周期刷新。enabled 决定是否真的跑；interval<=0 用内置下限。
-// 首轮立刻跑（并发，不阻塞启动），之后按 interval 循环，直到 ctx 结束。
+// 首轮立刻跑（并发，不阻塞启动）。开关与周期之后可用 SetHostDiscovery 热改，无需重启。
 func (c *Client) StartHostDiscovery(ctx context.Context, enabled bool, interval time.Duration) {
-	if !enabled {
-		log.Printf("[domains] 自动跟进已关闭（upstream.host_discovery=false），agent 基址用常量/显式配置")
-		return
-	}
+	c.discMu.Lock()
+	c.discCtx = ctx
+	c.discMu.Unlock()
+	c.SetHostDiscovery(enabled, interval)
+}
+
+// SetHostDiscovery 热改域名自动发现的开关与周期，无需重启。
+//
+// 开：没在跑就拉起后台 goroutine（首轮立刻跑，不阻塞调用方）；已在跑只换周期。
+// 关：停掉后台 goroutine（已发现出来的基址保留，回落常量继续可用）。
+func (c *Client) SetHostDiscovery(enabled bool, interval time.Duration) {
+	c.discMu.Lock()
 	if interval < time.Minute {
 		interval = time.Minute
 	}
-	go func() {
-		if err := c.DiscoverHosts(ctx); err != nil {
-			log.Printf("[domains] 首轮发现未完全成功（已回退常量）：%v", err)
+	c.discInterval = interval
+	if !enabled {
+		if c.discRunning {
+			close(c.discStop)
+			c.discRunning = false
 		}
-		t := time.NewTicker(interval)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				if err := c.DiscoverHosts(ctx); err != nil {
-					log.Printf("[domains] 周期刷新未完全成功（沿用现有基址）：%v", err)
-				}
+		done := c.discDone
+		c.discMu.Unlock()
+		if done != nil {
+			<-done
+		}
+		log.Printf("[domains] 自动跟进已关闭（upstream.host_discovery=false），agent 基址用常量/显式配置")
+		return
+	}
+	if c.discRunning {
+		c.discMu.Unlock()
+		return
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	c.discStop = stop
+	c.discDone = done
+	c.discRunning = true
+	c.discMu.Unlock()
+	go c.discoverLoop(stop, done)
+}
+
+// discoverLoop 首轮立刻发现，之后按当前周期循环，直到 stop/ctx 结束。
+func (c *Client) discoverLoop(stop, done chan struct{}) {
+	defer close(done)
+	ctx := c.discCtxValue()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := c.DiscoverHosts(ctx); err != nil {
+		log.Printf("[domains] 首轮发现未完全成功（已回退常量）：%v", err)
+	}
+	for {
+		t := time.NewTicker(c.discIntervalValue())
+		select {
+		case <-stop:
+			t.Stop()
+			return
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+			if err := c.DiscoverHosts(ctx); err != nil {
+				log.Printf("[domains] 周期刷新未完全成功（沿用现有基址）：%v", err)
 			}
 		}
-	}()
+	}
+}
+
+// discIntervalValue 当前发现周期（下限 1 分钟）。
+func (c *Client) discIntervalValue() time.Duration {
+	c.discMu.Lock()
+	defer c.discMu.Unlock()
+	if c.discInterval < time.Minute {
+		return time.Minute
+	}
+	return c.discInterval
+}
+
+// discCtxValue 发现用的上下文（StartHostDiscovery 时传入，可能为 nil）。
+func (c *Client) discCtxValue() context.Context {
+	c.discMu.Lock()
+	defer c.discMu.Unlock()
+	return c.discCtx
 }
 
 // discoveryHTTP 发现用的客户端：短超时，不跟着运行时的长超时走（发现是辅助路径，

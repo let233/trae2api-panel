@@ -181,6 +181,24 @@ func (h *Handler) maxFunction() string {
 	return DefaultMaxFunction
 }
 
+// maxEvidenceHeader 是网关就「这次 Max 到底怎么发的」留下的唯一回执。
+//
+// 面板测速页要回答「Max 上下文生效了吗」，而这件事只能由上游决定：上游模型表
+// （/v1/models 里的 __max 变体名 + 更大的窗口）没声明，网关就按默认档发出。
+// 但这个决定发生在请求发出之前、只写进日志——客户端看响应是看不出来的：2026-12-01
+// 实测 SSE 与非流式的回执里 model 都是入站原名，usage 不带任何窗口信息。所以把决定
+// 本身写进响应头：勾了 Max 是意图，上游 200 是上游收下了这个名字，两者都不是证据。
+const maxEvidenceHeader = "X-Trae2api-Max-Context"
+
+// markMaxEvidence 出站前记录 Max 决策；model 为空 = 上游没声明更大窗口。
+func markMaxEvidence(w http.ResponseWriter, model, fn string) {
+	if strings.TrimSpace(model) == "" {
+		w.Header().Set(maxEvidenceHeader, "ignored")
+		return
+	}
+	w.Header().Set(maxEvidenceHeader, "applied; model="+model+"; function="+fn)
+}
+
 // applyPrompt 出站前按模式改写系统提示词；passthrough（默认）原样返回。
 func (h *Handler) applyPrompt(body []byte) []byte {
 	rt := h.runtime()
@@ -876,8 +894,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// （本仓 2026-10-04 实测 4 模型 × 4 轴 16/16 全 200），只影响窗口声明。
 			body = setFunctionInBody(body, h.maxFunction())
 			log.Printf("[max] uid入站模型=%s 出站 model=%s function=%s", configName, v, h.maxFunction())
+			markMaxEvidence(w, v, h.maxFunction())
 		} else {
 			log.Printf("WARN: [max] %s 没有更大的 Max 窗口（上游表无 __max 或与 dev 同窗口），本请求按默认档发出", configName)
+			markMaxEvidence(w, "", "")
 		}
 	}
 
@@ -1030,10 +1050,11 @@ func (h *Handler) acquireAccount(tried map[string]bool, sessKey, realm string) (
 func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, peek chatRequest, sessKey string, tr *reqTrace, shown string) (bool, error) {
 	refreshed, err := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew)
 	if err != nil {
-		var ue *upstream.Error
-		if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
-			// 一次 401 不杀号：连续 NoteSessionDead 达阈值才禁用（阈值见 pool）。
-			h.cfg.Pool.NoteSessionDead(acct.UID)
+		if upstream.IsCredentialDead(err) {
+			// 凭证级失效立刻下线：这号不会再自己活过来，留着只会每轮白耗一次换票 + 一次 401。
+			if h.cfg.Pool.BanCredential(acct.UID, upstream.BanReason(err)) {
+				log.Printf("[ban] uid=%s 换票被拒，已立即下线：%v", acct.UID, err)
+			}
 		} else {
 			// token 刷新失败不是一次对话调用，不计用量；但账号本身有问题，按罚号记一次。
 			h.cfg.Pool.NoteError(acct.UID)
@@ -1166,7 +1187,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 // noteFailure 按错误类型记账（HTTP 级与流内错误共用这一张表）：
 //   - 1005 权益不足 → 计划硬冷却（plan_credit）；
 //   - 429/4008 限流 → 软冷却（指数退避到 soft_rate_max）；
-//   - 401 session 失效 → 连续达阈值才禁用；
+//   - 401 session 失效 → **立即**下线（BanCredential，不等第二次）；
 //   - 5xx → 熔断计数；
 //   - 其余 4xx（参数/404 等）→ 降权计数，不罚号；
 //   - ErrNone（模型/参数问题，如 4001）→ 不记账：与账号无关，写进去只会污染状态。
@@ -1194,7 +1215,10 @@ func (h *Handler) noteFailure(uid, model string, kind upstream.ErrKind) {
 	case upstream.ErrSoftRate:
 		h.cfg.Pool.CooldownSoft(uid, "429 rate limit")
 	case upstream.ErrSessionDead:
-		h.cfg.Pool.NoteSessionDead(uid)
+		// 401 立即封禁（用户口径：掉线就下线，不给它继续被轮到的机会）。
+		if h.cfg.Pool.BanCredential(uid, "HTTP 401 会话失效，已下线（重新登录后启用）") {
+			log.Printf("[ban] uid=%s 401 会话失效，已立即下线", uid)
+		}
 	case upstream.ErrServer:
 		h.cfg.Pool.NoteError(uid)
 	default:

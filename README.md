@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>把 Trae 免费对话通道包成 OpenAI / Anthropic 兼容 API 的多账号网关 · 附 Web 管理面板</b><br>
-  三协议入站 · 多账号轮转 · 自动签到 · Token 保活 · 会话粘性 · <b>截断自动续写</b> · <b>断流四条防线</b> · 单二进制 · 零第三方依赖
+  三协议入站 · <b>凭证直加</b> · 多账号轮转 · 自动签到 · Token 保活 · 会话粘性 · <b>截断自动续写</b> · <b>断流四条防线</b> · 模型测速 · 单二进制 · 零第三方依赖
 </p>
 
 <p align="center">
@@ -48,7 +48,7 @@
 
 Traework2API 是一个自托管的 **OpenAI 兼容反向代理网关**，把 Trae 的免费对话通道（`llm_utils_chat` + `function=solo_work_lite`）包装为统一服务。入站支持 `chat_completions`（`POST /v1/chat/completions`）、`codex_responses`（`POST /v1/responses`）与 `anthropic_messages`（`POST /v1/messages`，同样接受 `POST /messages`）。
 
-- 官方不提供 OpenAI 形态的开放 API，本项目通过**浏览器登录换票**（面板「添加账号」或 `login.sh`）获取账号凭证，在网关侧做 token 自动刷新、账号池调度与流量治理；
+- 官方不提供 OpenAI 形态的开放 API，本项目通过**凭证直加（粘 Token）**或**浏览器登录**（面板「添加账号」或 `login.sh`）获取账号凭证，在网关侧做 token 自动刷新、账号池调度与流量治理；**`cloudIdeJwt` 本身就是凭证本体，加号全程不换票**；
 - 面向**个人多账号**场景：积分加权选号、单号故障自动换号、冷却 / 熔断防止雪崩、会话粘性保证多轮上下文不跳号；
 - 对客户端暴露 `chat_completions`、`codex_responses` 与 `anthropic_messages` 三种协议，**先归一成 chat 请求再走同一条链路**（切号、冷却、会话粘性、提示词改写、出站改写），上游仍是 Trae chat SSE。
 
@@ -61,7 +61,7 @@ Traework2API 是一个自托管的 **OpenAI 兼容反向代理网关**，把 Tra
 | 能力 | 说明 |
 |---|---|
 | 🔌 **三种入站协议** | `POST /v1/chat/completions`（OpenAI chat）、`POST /v1/responses`（Codex；`wire_api="chat"` 已在 Codex 0.84+ 移除，只认 Responses）、`POST /v1/messages` 与 `POST /messages`（Anthropic Messages，含 `x-api-key` 鉴权）。三者都先转成 chat 请求再走**同一条链路**，上游仍是 Trae chat SSE；另有 `GET /v1/models` |
-| 🔄 **多账号池** | 积分加权挑选（闲置补偿 + 快过期优先）、在途限额、熔断 / 降权 / 计划冷却、**401 连续 3 次才禁用**（一次抖动不杀号）、请求级轮转 |
+| 🔄 **多账号池** | 积分加权挑选（闲置补偿 + 快过期优先）、在途限额、熔断 / 降权 / 计划冷却、请求级轮转；**凭证级 401 / 换票被上游拒绝立即下线**（这类失效是确定性结论，重试一万次也是同一个 401），429 / 4008 / 5xx 这类真抖动才走退避 |
 | 🛡️ **流内错误分类** | HTTP 级与 `event:error` 共用一张表：1005 权益不足 → 12h 计划冷却；4008 / 限流文案 → 软冷却退避；401 / 429 / 404 / 5xx 各归各类；**4001「model config is empty」一类模型 / 参数问题不罚号**——它不是账号的问题，记账只会把好号推向熔断 |
 | ✂️ **截断自动续写** | SOLO 单次输出有硬上限（按变体不同：32000 / 16000），而 `done` 仍假报 `finish_reason:"stop"`。网关识别「本段撞了该模型的 cap 且是纯文本」后用「已输出内容作 assistant + 续写指令」补发同模型请求，帧接进同一条流：客户端只看到一个 `stop`、正文连续，usage 跨段求和 |
 | 🧵 **断流四条防线** | 首帧 1.5s 心跳（客户端 3~4s 会自己断连）、心跳不堵换号、已提交流的错误降级成协议内 error 帧、传输层断链先补 `finish_reason=length` 再上抛；另有「停在预告句上」的救援续写（等用户拍板时不救）与非流式同口径。判据与边界见[下文](#断流的另外四条防线) |
@@ -69,8 +69,54 @@ Traework2API 是一个自托管的 **OpenAI 兼容反向代理网关**，把 Tra
 | 🧲 **会话粘性** | 同一会话的多轮请求粘同一账号（命中上游 prompt 缓存），失败自动解绑 |
 | 📊 **可观测** | 按「时间片 × 账号 × 模型」记请求数 / 失败数 / token / 延迟的调用用量台账，面板可查；每请求一行表格日志（TTFB / token / 积分 / 出站形态） |
 | 💬 **系统提示词改写** | `passthrough` / `custom` / `append` 三态，出站前替换或追加 |
-| 🔑 **登录闭环** | `login.sh` 自生成登录链接 → 浏览器登录 → 粘贴回调链接 → 换 token 落盘（面板「添加账号」同一流程；Trae 只认它自己的本机回调，见下） |
-| 🖥️ **Web 管理面板** | 内嵌单页面板（明暗主题），账号运维 / 模型档位查询 / 在线改配置（热生效）/ 运行日志 / 用量台账，见 [管理面板](#管理面板) |
+| 🔑 **凭证直加（Token 为主凭证）** | 粘一串 `cloudIdeJwt` 就落盘进池，**全程不换票**；`refreshToken` 有就存、没有也照加。理由见[本次更新](#本次更新v20261212029)——换票成不成功根本不是「这个号能不能用」的判据 |
+| 🧬 **设备身份随票落盘** | 客户端 1.107.x 起换票要 `DeviceInfo`(12 项) + `DeviceProof`（EC P-256 签名），而 refreshToken **绑死在签发它的那套设备上**（换 device_id / 换密钥一律 `20403 Token device not match`）。密钥对与机器标识随凭证同生共死：登录时生成、每次换票复用、落盘与导出都带上 |
+| 📦 **批量导入 / 导出** | 认三家具代表性的备份形状（`{accounts:[…]}` / `pool.json` v1.x / `cloudIdeJwt`）+ 本仓嵌套凭证，多选文件 / 拖放 / 粘贴，选完自动解析预览、后台作业带进度；导出四种格式，四种都能再次导入 |
+| 🖥️ **Web 管理面板** | 内嵌单页面板（明暗主题 + ≤760px 手机抽屉导航）：账号池运维 / **模型测速** / 模型列表（按通道分列）/ 积分构成 / 用量与请求记录 / 在线改配置（**全量热生效，没有「改了要重启」的字段**），见 [管理面板](#管理面板) |
+
+## 本次更新（v2026.12.1.2029）
+
+### 新增功能
+
+- **凭证直加：Token 就是主凭证（`internal/panel/credential_add.go`）**
+  加号不再是「拿 refreshToken 去换票」这一条路。粘贴一串 `cloudIdeJwt` 直接落盘进池，**全程不调用任何换票接口**，与参考实现 [Trae2api-cn](https://github.com/autumnsentiment/Trae2api-cn) 的 `src/auth.py:1760 add_account` 同一口径。
+  改这样是因为实测（2026-12-01）：那批号的 `refreshToken` 早已轮换失效（`ExchangeToken` 回 401 / `20101 refresh token is invalid`），而 `cloudIdeJwt` 本身照样能用（签到 status、积分 `ide_user_ent_usage` 都是 200）——**换票成不成功根本不是「这个号能不能用」的判据**。原实现必换票，结果「只有 Token」和「RT 已轮换」的号一个都加不进来（26 个测试号里有 4 个只有 `cloudIdeJwt`）。
+- **设备身份（DeviceProof）与 refreshToken 同生共死（`internal/auth/device.go`）**
+  上游把 refreshToken 绑在签发它的那套设备上：换 `device_id` 或换密钥一律回 `401 {"Code":"20403","Message":"Token device not match."}`（实测）。所以 EC P-256 密钥对、`device_id` / `machine_id`、设备描述（`DeviceInfo` 要求 12 项齐全，缺一项即被判设备不一致）在登录时生成并落盘，之后每次换票复用；导出账号时一并带上——只导 refreshToken 的话，导回去也换不动票。
+- **token-first 的号状态判定**
+  换票被拒 ≠ 号死了。现在先探 Token（签到状态 → 额度快照，任一成功即判定「活」），活着就只把那枚换不出票的死票摘掉（`DropRefreshToken`），账号照常可用；Token 也不认才算凭证失效。
+  生死线**刻意不用 `GetUserInfo`**：实测同一枚完全可用的 Token，ug 族（签到 / 额度）回 200，`GetUserInfo` 却回 401 / `20310 The user is not logged in`——那个接口依赖云端会话态，会话先过期、Token 照样能签到扣额度。
+- **面板：模型测速页**
+  打的是**本进程自己的 `/v1/chat/completions`**——一次测速 = 一次真实调用，鉴权、地区前缀（`cn:` / `intl:`）、模型改写（`__max`）、账号轮询与冷却、SSE 聚合全走线上同一条路。绕过网关直连上游能测出一个更好看的数，但它不反映线上任何一段真实路径。支持文本 / 工具两种模式、超时（上限 600s）、`max_context`、思考档位（`minimal` / `low` / `medium` / `high`），可搜下拉加模型、串行跑、逐条进度；**Max 是否生效只转述网关回执**（`maxEvidenceHeader`），不替上游猜。
+- **面板：积分构成页**
+  一个账号的余额是若干积分包之和。按来源归并（老用户福利 / 每月登录赠送 / 签到奖励…）、按 UID 稳定配色（重排不换色）、到期分布 + 「越临近越不透明」的紧迫度可视化、逐包明细（正余额默认展开若干、其余与已用完折叠）。国内积分与国际美元**分口径各算各的**，绝不互相兜底或换算。
+- **面板：账号池运维与导入导出**
+  分页 / 搜索 / 多选 / 批量（客户端按 10 个一组分片，既能报进度又不会被中间层掐断）/ 一键勾选已禁用号（跨页按当前筛选范围）/ 签到状态只读查询（不领取、不吃额度）/ 单号刷票 / 凭证预览（只回 token 前缀与长度）/ 换指纹（9074 设备维度风控）/ 导出。导入收进「添加账号」弹窗的第三个 tab：选文件或粘贴即自动解析预览，不落盘。
+- **配置全量热生效**
+  删掉 `RestartFields`——**没有「改了要重启」的字段了**。保存路径逐个下发运行时 setter：池限制、运行期设置、出站身份 / 超时、会话粘性开关与 GC 周期、排程时点 / 开关 / 余额周期（`Apply` + reconfig 信号，循环重建触发时刻）、请求归档、用量台账、池状态文件路径、凭证目录、域名自动跟进，以及**监听地址**（显式 `net.Listen` 换监听，在途连接不受影响）。
+- **系统提示词正文进配置**
+  `prompt.text` 直接写在配置里（面板上是文本框，另有「填入内置默认」按钮），不再要求用户先 ssh 上去放个文件；`prompt.file` 只作老配置兜底（读到就当场迁进 `Text`）。正文优先级：`text` > `file` > 内置默认。
+- **手机可用的抽屉导航**
+  ≤760px 时侧栏收成抽屉（遮罩 + `aria-expanded` + `body.nav-open` 锁滚动），面板在手机上不再是「挤成一条」的桌面布局。
+
+### 修复
+
+- **`refreshToken` 被空值覆盖（真事故）**：用别的键名（`refresh_token` / `refresh` / `rt`）导进来的凭证解析出空票，一次签到成功后 `SaveAtomic` 就把盘上唯一那枚票覆盖成 `""`，这个号从此永久「no refreshToken」——而用户翻文件明明看得到票。现在落盘前先与盘上那份对齐（`adoptDiskSecretsLocked`）：内存里为空的字段**不许**抹掉盘上非空的值；只有用户显式要求（`DropRefreshToken`）才允许扔掉那枚死票，且本次落盘不许从盘上把它复活。
+- **启动即下线「只有 accessToken」的号**：加号改成 Token 直存之后，这种号是**正常号**（ug 族接口只认 `Authorization` 里的 Cloud-IDE-JWT），不再扫、不再自动下线——否则刚从面板加进来的号会被自己踢出池子。
+- **国际号的域名被顶掉**：换票前写一遍 domain、落盘前又硬写一遍 `trae.cn`，后一遍把国际号的域名顶掉，`GetUserInfo` 打到国内域名上就成了「上游没返回可用 UserID」。抽 `loginRealmHosts` 只算一次。
+- **登录页与换票的 `client_id` 必须同档**：`auth_from` 写成 solo，签出来的就是「SOLO 线签发的票」，换票恒 `10101`。两边统一走 `p.clientID()`（面板可热改，留空回落内置 `ono9krqydwx5` / `TRAE.stable`），不一致的话刚登录完换票就报「ClientID 不匹配」。
+- **拿 `GetUserInfo` 判号死活 → 好号被误下线**：2026-12 真机踩到——导入 26 个号后首轮保活把 3 个 ug 族仍回 200 的号下线了。保活、签到换票、重试三条路径现在共用 token-first 兜底（scheduler 注入 `ProbeCredential`）。
+- **凭证级失效不再数次数**：`sessionDeadThreshold = 3` 已删。refreshToken 被轮换或与设备密钥对不上之后，每一次换票都只会回同一个 401，数到第 3 次除了多耗两轮上游请求、把「该重登了」这个结论拖后几十分钟，没有任何收益。旧状态文件里的残留计数会在刷新 / 调用成功时清掉。
+- **配置保存误报「需重启」/ 白切一次归档写线程**：`ParseBody` 的结果比对口径不一致，每次保存都误报一条。随 `RestartFields` 一起消失。
+- **前端 XSS / 属性注入**：`esc` 改成文本与属性双安全转义（显式替换 `& < > " '`，`&` 必须最先，避免二次转义）——只用 `div.innerHTML` 不转义引号，字符串拼进 `title="..."` 这类属性时能闭合属性并注入事件处理器。
+- **复制按钮在「http + 局域网 IP」下静默失效**：`navigator.clipboard` 只在安全上下文（https / localhost）可用，而面板经常是从内网 IP 用 http 打开的，那时它是 `undefined`，点了没反应。补 `execCommand` 兜底。
+- **密钥存 `sessionStorage`（每标签页一份、关掉就没）改为 `localStorage`**：密钥的唯一事实源是后者；登出时两个 store 都清，修复前写进 `sessionStorage` 的遗留值也一起带走。
+- **后台轮询的 401 会盖住钥匙门**：轮询发出时还没密钥，这次 401 回来时密钥已经填好了——不再把弹窗重新盖上去。
+- **美元号被整卡显示成 0**：`credit_unit` 与 `unit` 指同一个概念，漏认一个的后果是国际号被判成积分号、整张卡显示 0（还静默不报错）。接口侧统一成 `credit_unit`，前端两个键名都容错；`fmtUSD` 最多给 6 位小数（国际号已用量实测 `$0.00059`，固定 2 位会印成 `0.00`）。
+- **复选框 / 开关永远存成 `false`**：`el.value` 恒为 `"on"`，靠值判断会把「勾上」也写成 false。改成按 `checked` 提交；`api_key` 与 `prompt_text` 例外——空串也要提交（清空 = 关鉴权 / 退回内置默认），否则用户怎么删都删不掉。
+- **整点循环会吞档**：从**计划时点**推进而不是每轮 `time.Now()`。任务耗时跨过相邻两档时点时，用墙上时间重算会看到「下一档已经过去」而直接跳到次日，把中间那档静默吞掉。
+- **余额循环「关了再开要重启」**：改成停掉 ticking 但保持存活，等热改把它重新打开——直接退出 loop 就再也没人能把它拉起来。
+- **模型列表搜索搜不到能力**：能力改成可搜胶囊（上游那一列 `reasoning_model` 每行都一样，拆成能扫的胶囊才有信息量，否则搜「视觉」搜不到）；通道由筛选器变成列，**不跨通道去重**——同一模型两条线都可用时两列各出现一次，这正是「这条线现在有哪些模型」要回答的事。
 
 ## 快速开始
 
@@ -113,20 +159,26 @@ curl http://127.0.0.1:7864/v1/messages \
 
 Trae 登录页强制回调 `127.0.0.1`，但浏览器与服务器不需要同机：
 `login.sh` 自生成登录链接，登录成功后你把地址栏回调链接粘回去即可。
-（同一件事在面板里也能做：点「登录账号」→ 粘贴回调 → 换票落盘，见「管理面板」。）
+（同一件事在面板里也能做：点「添加账号」→ 粘贴回调或直接粘 `cloudIdeJwt`，见「管理面板」。）
 
 ```bash
 # 1. 在服务器（或任意机器）运行 login.sh
 ./login.sh
-#    → 打印登录链接（带 127.0.0.1 回调 + 新的 machine/device id）
+#    → 打印登录链接（带 127.0.0.1 回调 + 新的 machine/device id + 与换票同档的 client_id）
 
 # 2. 用浏览器打开链接登录（手机号/验证码）
 #    登录成功后浏览器跳到打不开的 127.0.0.1 地址
 
 # 3. 复制浏览器地址栏的完整回调链接，粘贴到 login.sh
-#    → 解析 refreshToken/userInfo → ExchangeToken 换 token → GetUserInfo 拿 uid
+#    → 解析 userJwt.Token（= Cloud-IDE-JWT，凭证本体）与随行的 refreshToken
+#    → 生成并落盘换票设备身份（EC P-256 密钥对 + device_id，与 refreshToken 同生共死）
 #    → 落盘 auths/trae-{uid}.json → 自动签到 + 查积分 → 重启容器加载新账号
 ```
+
+**换票不再是加号的必经之路**（2026-12-01 起）：`cloudIdeJwt` 本身就是凭证，面板「添加账号」
+粘一串就落盘进池，`refreshToken` 有就存、没有也照加。旧实现必换票，导致「只拿到 Token」和
+「RT 已被轮换」的号一个都加不进来 —— 实测那批号的 `ExchangeToken` 回 `401 / 20101`，而同一枚
+`cloudIdeJwt` 的签到与额度接口都是 `200`。理由与边界见[本次更新](#本次更新v20261212029)。
 
 **`ClientID` 与账号强绑定，别改**（2026-10-15 实测）：`refresh token` 是**按 `ClientID` 铸**的，
 换票时两者必须同档，跨档一律 `10101 无效参数`（2×2 全交叉矩阵在两个 host 上、正序倒序各跑一遍，
@@ -156,7 +208,7 @@ go build -o tw2api ./cmd/server
 | `upstream` | 超时三元组（短请求 / 首字节 / 流内空闲）+ `user_agent` / `client_version` 覆盖 |
 | `pool` | 在途限额、熔断、降权、闲置补偿、快过期窗口 |
 | `session_sticky` | 会话粘性开关 / TTL / GC 周期 |
-| `prompt` | 系统提示词改写模式与文件 |
+| `prompt` | 系统提示词改写模式与正文（`text` 优先，`file` 只作老配置兜底） |
 
 全部项可用 env 覆盖：`TW2A_LISTEN` / `TW2A_AUTH_DIR` /
 `TW2A_STATE_FILE` / `TW2A_DEFAULT_MODEL` / `TW2A_PLAN_CREDIT` / `TW2A_SOFT_RATE` /
@@ -397,18 +449,36 @@ access token 活 14 天，只在「过期前 24h」刷等于 refresh token 链�
 就只能重新登录（掉线）。每天摸一次，链不会冷。刷新 token 不吃积分，只换凭证并原子落盘 `auths/`。
 面板「全部保活」= 同一件事的手动入口（`POST /panel/api/keepalive`）。
 
-session 失效（上游 `1001` / `20101`，refresh token 也救不回来）**连续 3 次**才永久禁用：一次 401 多是
-上游抖动，见到就杀号会让可用账号凭空下线。期间任何一次刷新成功都清零（`ClearSessionDead`），
-误判的号自己回来；真被判死的号用面板「启用」（`POST /panel/api/accounts/{uid}/enable`）清掉禁用标记、
-计数与冷却直接复池，不必再「移除 + 重登」。计数与禁用状态都落 `state_file`。
+凭证级失效（上游 `401` / 换票被拒）**立即**永久禁用（`BanCredential`）：这类失效是确定性结论，重试一百次也是
+同一个 401，早一轮下线就少一轮无效上游调用，也能让面板上的「需重登」尽早显形。确属抖动的（`429` / `4008` /
+`5xx`）走 `CooldownSoft` / `NoteError` 的退避路径，不进这条。
+**换票被拒 ≠ 号死了**：先探 Token（`ProbeCredential`：签到状态 → 额度快照，任一成功即「活」），活着就只把
+那枚换不出票的死票摘掉（`DropRefreshToken`），账号照常可用——导入来的号（票绑在别人设备上）换票必败，
+没有这一步就是每天自毁一批好号。真被判死的号用面板「启用」（`POST /panel/api/accounts/{uid}/enable`）
+清掉禁用标记与冷却直接复池，不必再「移除 + 重登」。
 
 ## 管理面板
 
 浏览器打开 `http://127.0.0.1:7864/panel/`。页面和 `app.js` 不用密钥；`/panel/api/*` 与 `/v1`
 共用 `config.json` 里的 `api_key`（「配置」页可见可改，保存后两边同时换新）。没设密钥时这些接口只接受本机连接。
+密钥存浏览器 `localStorage`（不是 `sessionStorage`——后者每标签页一份、关掉就没了），登出即清；
+≤760px 时侧栏收成抽屉，手机上也能用。
+
+六个页面：
+
+| 页面 | 做什么 |
+|---|---|
+| **账号池** | 分页 / 搜索 / 多选 / 批量（10 个一片提交并报进度）、一键勾选已禁用号、签到状态只读查询、单号刷票、凭证预览（只回 token 前缀与长度）、换指纹（9074 设备维度风控）、导入 / 导出、积分到期提醒（默认露最近 3 个号） |
+| **模型** | 按上游 `function` 分列（`solo_work_lite`=Work / `solo_coder`=Coder），能力做成可搜胶囊，倍率与限免照上游原值；不跨通道去重 |
+| **模型测速** | 打本进程自己的 `/v1/chat/completions`（**走完整链路**：鉴权 / 地区前缀 / 模型改写 / 账号轮询 / SSE 聚合），文本与工具两模式、超时、`max_context`、思考档位；串行跑、逐条进度 |
+| **积分构成** | 余额=若干积分包之和：按来源归并、按 UID 稳定配色、到期分布 + 紧迫度、逐包明细（正余额展开、已用完折叠）；国内积分与国际美元**分口径不混算** |
+| **用量 / 请求记录** | 时间片 × 账号 × 模型台账 + 维度表 + 按小时序列；每请求一行日志（TTFB / token / 积分 / 出站形态），带时间范围控件 |
+| **配置** | 全量热生效（没有「改了要重启」的字段）；提示词正文直接写文本框，附「填入内置默认」 |
 
 「模型」页按上游 `get_detail_param` 原值列出模型的 `capability`（`model_capability`）与思考
 相关字段（`model_extra_config` 里的 `Thinking.Type`、`reasoning_effort_config` 原文），不做解释和换算。
+上游这条接口**没有** low/medium/high 档位列表，所以档位（medium/HIGH/low）与开关（enabled/disabled）
+分开照原值显示，不互相换算；形状不认识时就留破折号，不猜。
 
 三种入站协议在 handler 层先归一成一份 chat 请求（`responses.go` / `messages.go`），再进上面这条
 管线，所以切号/冷却/会话粘性/台账对三条路一样生效。`codex_responses` 不保存
@@ -995,8 +1065,9 @@ CN  checkin status: status=200 {"checked_in":true,"code":0,"credits":100,...,"me
 想免粘贴就得在**浏览器那台机器**上跑个监听 18080 的本机中继（面板在服务器上时它够不着服务器的回环地址）。
 
 保存配置后**立即生效**：冷却/熔断/降权/在途/闲置/快过期、会话粘性开关与 TTL、提示词模式与文件、
-默认模型、超时与出站身份。**需重启**：`listen`、`auth_dir`、`state_file`、整个 `schedule`
-（时点与开关）、`session_sticky.gc_interval`——面板保存时会明确列出，不会假装已生效。
+默认模型、超时与出站身份。**全部热生效**：`listen`（显式 `net.Listen` 换监听，在途连接不受影响）、`auth_dir`、`state_file`、
+整个 `schedule`（时点 / 开关 / 余额周期，`Apply` + reconfig 信号重建触发时刻）、`session_sticky.gc_interval`
+也都保存即改——**没有需要重启的字段了**（`RestartFields` 已删除）。
 
 「用量」视图：按窗口（24h/72h/7 天/30 天/全部）汇总请求数、失败数、输入/输出 token、
 平均延迟与吐字速率，可按模型、按账号、按时序下钻。失败尝试也计入请求数——重试放大正是
@@ -1130,21 +1201,22 @@ coder 表怎么来的：同一台 agent 主机、同一个 `/api/agent/v3/llm_ut
 ## 目录结构
 
 ```
-cmd/server/       HTTP 服务（config + main）
+cmd/server/       HTTP 服务（config + main + modeltest 测速执行体）
 cmd/signin/       批量签到工具
 cmd/credit/       积分查询工具
 assets/           README 图标等静态配图
-internal/auth/    auth 文件解析/原子写回
+internal/auth/    auth 文件解析/原子写回 + device.go（换票设备身份：EC P-256 密钥对 + DeviceProof）
 internal/upstream/ Trae 上游客户端 + SSE 转换
 internal/pool/    账号池（冷却/禁用/积分）
 internal/scheduler/ 定时签到 + token 保活
 internal/server/  三种入站协议（chat / responses / messages）+ 共用请求链路
-internal/panel/   /panel/ 管理页（go:embed）
+internal/panel/   /panel/ 管理页（go:embed）+ credential_add.go（Token 直加）
+                  + accounts_io.go（批量导入/导出）+ modeltest.go（测速接口）
 internal/session/ 会话粘性（会话 → 账号 绑定表）
 internal/prompt/  系统提示词（内置默认 + 文件覆盖 + 改写）
 internal/usage/   调用用量台账（分桶 + 持久化）
 login.sh / signin.sh / credit.sh  运维脚本
-auths/            （gitignored）trae-*.json 凭证
+auths/            （gitignored）trae-*.json 凭证（含 devicePrivateKey / devicePublicKey）
 data/             （gitignored）state.json 池状态、usage.json 用量台账
 ```
 

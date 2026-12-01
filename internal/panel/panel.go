@@ -27,7 +27,7 @@ import (
 	"traework2api/internal/usage"
 )
 
-// Config 面板依赖。AuthDir 用进程启动时的目录，改配置里的路径要重启才生效。
+// Config 面板依赖。
 type Config struct {
 	Pool      *pool.Pool
 	Upstream  *upstream.Client
@@ -39,12 +39,18 @@ type Config struct {
 	BindAll bool
 	Logs    *Ring
 	Models  func() []map[string]any
-	Usage   *usage.Recorder // 可选，用量台账
+	// TestModel 模型测速执行体（model_test.go）。真正实现由 web 侧注入——它打的是
+	// 本进程自己的 /v1/chat/completions，所以测出来的是线上真实链路（鉴权、地区、
+	// 改名、轮询、聚合）的耗时，不是绕过网关直连上游的理想值。nil = 该接口 501。
+	TestModel func(ctx context.Context, req ModelTestRequest) ModelTestResult
+	Usage     *usage.Recorder // 可选，用量台账
 	// RequestLog 可选，请求级指标/归档（运行日志页的「请求记录」）。nil = 该接口 501。
 	RequestLog *reqlog.Recorder
-	ConfigPath string
-	LoadConfig func() (any, error)
-	SaveConfig func(raw []byte) ([]string, error)
+	// DefaultPrompt 内置默认提示词正文：面板「填入内置默认」按钮取它。nil = 按钮隐藏。
+	DefaultPrompt func() string
+	ConfigPath    string
+	LoadConfig    func() (any, error)
+	SaveConfig    func(raw []byte) ([]string, error)
 }
 
 // Panel 挂在 /panel/ 下，pattern 使用完整路径。
@@ -59,8 +65,18 @@ type Panel struct {
 	keyMu  sync.RWMutex
 	apiKey string
 
+	// authDir 账号凭证目录，随配置热改（SetAuthDir）。单独存一份而不是读 cfg.AuthDir：
+	// cfg 是 New 时复制进来的快照，配置改了它不会变。所有读点走 authDirValue。
+	authDirMu sync.RWMutex
+	authDir   string
+
 	loginMu sync.Mutex
 	logins  map[string]loginSession
+
+	// 批量导入作业表（见 accounts_io.go）：一次导入可能几十个号，逐个换票要几十秒，
+	// 同步处理会把面板请求卡住（前端只能看着转圈）。这里只存进度，作业本身在 goroutine 里跑。
+	importMu sync.Mutex
+	imports  map[string]*importJob
 }
 
 // New 构建面板。Logs 为空时自建一个环，但 main 应传入和标准日志共用的那个。
@@ -71,10 +87,12 @@ func New(cfg Config) *Panel {
 	p := &Panel{
 		cfg:     cfg,
 		apiKey:  cfg.APIKey,
+		authDir: cfg.AuthDir,
 		mux:     http.NewServeMux(),
 		started: time.Now(),
 		logs:    cfg.Logs,
 		logins:  map[string]loginSession{},
+		imports: map[string]*importJob{},
 	}
 	p.mux.HandleFunc("GET /panel/{$}", p.index)
 	p.mux.HandleFunc("GET /panel/app.js", p.appScript)
@@ -83,16 +101,21 @@ func New(cfg Config) *Panel {
 	p.mux.HandleFunc("GET /panel/api/logs", p.withAuth(p.logsHandler))
 	p.mux.HandleFunc("GET /panel/api/request_logs", p.withAuth(p.requestLogs))
 	p.mux.HandleFunc("GET /panel/api/models", p.withAuth(p.models))
+	// 模型测速：一次 = 一次真实调用（见 model_test.go）。
+	p.mux.HandleFunc("POST /panel/api/models/test", p.withAuth(p.modelTest))
 	p.mux.HandleFunc("GET /panel/api/packages", p.withAuth(p.packages))
 	p.mux.HandleFunc("GET /panel/api/usage", p.withAuth(p.usage))
 	p.mux.HandleFunc("POST /panel/api/usage/save", p.withAuth(p.usageSave))
 	p.mux.HandleFunc("GET /panel/api/config", p.withAuth(p.getConfig))
+	// 内置默认提示词：给配置页的「填入内置默认」按钮用（只读，不落盘）。
+	p.mux.HandleFunc("GET /panel/api/prompt/default", p.withAuth(p.promptDefault))
 	p.mux.HandleFunc("POST /panel/api/config", p.withAuth(p.saveConfig))
+	// 加号主入口（credential_add.go）：收 {token,...} JSON、授权页回跳链接、或裸 Token，
+	// 一律 addCredential 直接落盘，**不换票**——与参考项目 add_account 同一口径。
+	p.mux.HandleFunc("POST /panel/api/accounts/add", p.withAuth(p.accountAdd))
+	// 浏览器授权：start 出链接，finish 收回跳里的 userJwt.Token（同样不换票）。
 	p.mux.HandleFunc("POST /panel/api/login/start", p.withAuth(p.loginStart))
 	p.mux.HandleFunc("POST /panel/api/login/finish", p.withAuth(p.loginFinish))
-	// refreshToken 直登：不经过浏览器把号加进来（授权页只认浏览器本机的 127.0.0.1 回调，
-	// 公网回跳实测被拒，见 login.go 顶部——所以这条路是唯一的免粘贴方案）。
-	p.mux.HandleFunc("POST /panel/api/login/refresh", p.withAuth(p.loginRefresh))
 	p.mux.HandleFunc("POST /panel/api/checkin", p.withAuth(p.checkinAll))
 	p.mux.HandleFunc("POST /panel/api/balance", p.withAuth(p.balanceAll))
 	p.mux.HandleFunc("POST /panel/api/keepalive", p.withAuth(p.keepaliveAll))
@@ -111,6 +134,15 @@ func New(cfg Config) *Panel {
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/refresh", p.withAuth(p.accountRefreshToken))
 	p.mux.HandleFunc("GET /panel/api/accounts/{uid}/json", p.withAuth(p.accountCredential))
 	p.mux.HandleFunc("POST /panel/api/accounts/import", p.withAuth(p.accountImport))
+	// 多格式凭证批量导入（accounts_io.go）：先 parse 出预览，再 run 起后台作业，最后按 id 轮询。
+	// 三种真实备份形状（accounts 数组 / 本仓嵌套 auth / 裸数组）都在服务端归一化。
+	p.mux.HandleFunc("POST /panel/api/accounts/import/parse", p.withAuth(p.accountImportParse))
+	p.mux.HandleFunc("POST /panel/api/accounts/import/run", p.withAuth(p.accountImportRun))
+	p.mux.HandleFunc("GET /panel/api/import_jobs/{id}", p.withAuth(p.importJobStatus))
+	// 多选批量动作（禁用/启用/暂停/签退冷却/换指纹/刷票/查额度/签到/移除）。
+	p.mux.HandleFunc("POST /panel/api/accounts/batch", p.withAuth(p.accountsBatch))
+	// 凭证导出：format=pool|trae|simple|auths，uids 逗号分隔（空=全部），直接下载 JSON。
+	p.mux.HandleFunc("GET /panel/api/accounts/export", p.withAuth(p.accountsExport))
 	p.mux.HandleFunc("GET /panel/api/checkin_status", p.withAuth(p.checkinStatus))
 	return p
 }
@@ -150,6 +182,21 @@ func (p *Panel) ApplyAPIKey(k string) {
 	p.keyMu.Lock()
 	p.apiKey = k
 	p.keyMu.Unlock()
+}
+
+// SetAuthDir 热改账号凭证目录，立即生效（面板保存配置改了 auth_dir 时调用）。
+// 目录里的 trae-<uid>.json 是账号凭证，改路径只影响后续读写；旧目录里的文件不动。
+func (p *Panel) SetAuthDir(dir string) {
+	p.authDirMu.Lock()
+	p.authDir = dir
+	p.authDirMu.Unlock()
+}
+
+// authDirValue 当前账号凭证目录。
+func (p *Panel) authDirValue() string {
+	p.authDirMu.RLock()
+	defer p.authDirMu.RUnlock()
+	return p.authDir
 }
 
 // sameOrigin 写请求是不是面板自己发的：浏览器跨站请求一定带自己的 Origin/Referer，
@@ -399,6 +446,7 @@ func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
 			case r2 := <-pkCh:
 				if r2.err != nil {
 					it.Error = r2.err.Error()
+					p.banIfDead(a.UID, r2.err) // 401 就地下线，别等到保活才处理
 				} else {
 					it.Packages = r2.packs
 					it.CreditUnit = r2.u.Unit
@@ -532,6 +580,16 @@ func (p *Panel) usageSave(w http.ResponseWriter, r *http.Request) {
 	}
 	p.cfg.Usage.Save()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// promptDefault 回内置默认提示词正文。前端拿它填文本框，用户改完再保存到
+// prompt.text —— 不需要在服务器上放文件。
+func (p *Panel) promptDefault(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.DefaultPrompt == nil {
+		writeErr(w, http.StatusNotImplemented, "内置提示词不可用")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "text": p.cfg.DefaultPrompt()})
 }
 
 func (p *Panel) getConfig(w http.ResponseWriter, r *http.Request) {
@@ -755,7 +813,7 @@ func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	path, err := authPath(p.cfg.AuthDir, uid)
+	path, err := authPath(p.authDirValue(), uid)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "bad uid")
 		return
@@ -783,6 +841,7 @@ func (p *Panel) refreshBalance(uid string) error {
 	// 面板就会显示成「无额度」——实测国际 Free plan 有 $1 额度、已用 $0.00059。
 	u, err := p.cfg.Upstream.UserEntUsageDetail(a)
 	if err != nil {
+		p.banIfDead(uid, err)
 		return err
 	}
 	p.cfg.Pool.SetBalance(uid, pool.Balance{

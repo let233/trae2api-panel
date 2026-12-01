@@ -115,7 +115,7 @@ func TestAuditDeltaAgentHostOverviewFieldsAreDead(t *testing.T) {
 // 注意这不是「值会被覆盖」：collectConfig() 返回的是整份 cfgLoaded（不在 CFG_MAP 里的键
 // 原样带回，ParseBody 也是 clone 后覆盖式 Unmarshal），所以保存不会丢这些键。
 // 缺的是**可见性与可操作性**：要关掉域名自动跟进、钉死 agent_host、或换 max_function，
-// 面板上没有入口，只能手改 config.json（host_discovery* 改完还要重启，见 RestartFields）。
+// 面板上没有入口，只能手改 config.json（这些键现在都能热生效，改完保存即可）。
 func TestAuditDeltaNewUpstreamConfigItemsAbsentFromPanelForm(t *testing.T) {
 	keys := []string{"host_discovery", "host_discovery_hours", "agent_host", "agent_host_intl", "max_function"}
 	app, err := os.ReadFile("app.js")

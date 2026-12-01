@@ -111,37 +111,36 @@ func TestDisablePersists(t *testing.T) {
 	}
 }
 
-func TestSessionDeadNeedsThreeStrikesAndPersists(t *testing.T) {
+func TestBanCredentialDisablesImmediatelyAndPersists(t *testing.T) {
 	fp := filepath.Join(t.TempDir(), "state.json")
 	p := New(fp)
 	p.Add(&auth.Auth{UID: "u1"})
 
-	if p.NoteSessionDead("u1") {
-		t.Fatal("第 1 次 session 失效不该禁用")
+	// 凭证级失效一次就下线：401 / 换票被拒是确定性结论，没有「再试两次」的窗口。
+	if !p.BanCredential("u1", "HTTP 401 凭证失效，已下线（重新登录后启用）") {
+		t.Fatal("首次凭证失效应立刻禁用")
 	}
-	if st, _ := p.Status("u1"); st.Disabled {
-		t.Fatalf("第 1 次就禁用了: %+v", st)
-	}
-	if p.NoteSessionDead("u1") {
-		t.Fatal("第 2 次不该禁用")
-	}
-	if !p.NoteSessionDead("u1") {
-		t.Fatal("第 3 次应触发禁用")
-	}
-	if st, _ := p.Status("u1"); !st.Disabled || st.Reason != "session dead" {
-		t.Fatalf("status=%+v", st)
+	if st, _ := p.Status("u1"); !st.Disabled || st.Reason == "" {
+		t.Fatalf("首次凭证失效未下线: %+v", st)
 	}
 
-	// 计数与禁用状态落盘：重启不该给故障号免费重试。
+	// 重复上报不该反复「又禁一次」：否则每轮保活都会刷一条同义日志。
+	if p.BanCredential("u1", "again") {
+		t.Fatal("已禁用的账号不该再返回 true")
+	}
+
+	// 禁用状态落盘：重启不该给故障号免费重试。
 	p2 := New(fp)
 	if st, _ := p2.Status("u1"); !st.Disabled {
 		t.Fatalf("禁用未持久化: %+v", st)
 	}
 
-	// 刷新成功清零后，再失败一次不该禁用（误判有复活路径）。
-	p2.ClearSessionDead("u1")
-	if p2.NoteSessionDead("u1") {
-		t.Fatal("计数清零后第 1 次就禁用了")
+	// 重登后 Enable 是唯一复活路径（没有「等一会儿自己好」的自动回退）。
+	if !p2.Enable("u1") {
+		t.Fatal("enable failed")
+	}
+	if st, _ := p2.Status("u1"); st.Disabled {
+		t.Fatalf("enable 后仍禁用: %+v", st)
 	}
 }
 
@@ -461,5 +460,30 @@ func TestCooldownPlanConcurrentWithApplyLimits(t *testing.T) {
 
 	if st, ok := p.Status("u1"); !ok || st.Reason != "plan 权益不足" {
 		t.Fatalf("硬冷却没落上: %+v ok=%v", st, ok)
+	}
+}
+
+// 重新登录/导入原机凭据后，这个号是「带着新票回来」的：不能再挂着旧的下线标记，
+// 否则导入成功但面板还是红的，用户只会以为导入没生效。
+func TestAddWithFreshRefreshTokenRevivesCredentialBan(t *testing.T) {
+	p := New(filepath.Join(t.TempDir(), "state.json"))
+	p.Add(&auth.Auth{UID: "u1", AccessToken: "at"})
+	if !p.BanCredential("u1", ReasonNoRefresh) {
+		t.Fatal("无 refreshToken 应被下线")
+	}
+	p.Add(&auth.Auth{UID: "u1", AccessToken: "at2", RefreshToken: "rt2"})
+	if st, _ := p.Status("u1"); st.Disabled {
+		t.Fatalf("带新票进来仍被禁用: %+v", st)
+	}
+
+	// 手工/风控类下线不该被一次 Add 静默解除（那类问题跟新票没关系）。
+	p2 := New(filepath.Join(t.TempDir(), "state.json"))
+	p2.Add(&auth.Auth{UID: "u2", AccessToken: "at", RefreshToken: "rt"})
+	if !p2.BanCredential("u2", "违规使用，管理员手工下线") {
+		t.Fatal("ban failed")
+	}
+	p2.Add(&auth.Auth{UID: "u2", AccessToken: "at2", RefreshToken: "rt2"})
+	if st, _ := p2.Status("u2"); !st.Disabled {
+		t.Fatalf("非凭证类下线被自动解除了: %+v", st)
 	}
 }

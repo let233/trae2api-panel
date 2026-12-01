@@ -91,6 +91,13 @@ func plainModel() upstream.ModelInfo {
 // 断言写在这一层才是「真的发出去了什么」。
 func chatWith(t *testing.T, cfg Config, body string) map[string]any {
 	t.Helper()
+	captured, _ := chatRun(t, cfg, body)
+	return captured
+}
+
+// chatRun 是 chatWith 的底：除了出站报文还给响应记录器，断言响应头只能在这一层。
+func chatRun(t *testing.T, cfg Config, body string) (map[string]any, *httptest.ResponseRecorder) {
+	t.Helper()
 	var captured map[string]any
 	if cfg.Upstream == nil {
 		cfg.Upstream = &upstream.Client{
@@ -123,7 +130,7 @@ func chatWith(t *testing.T, cfg Config, body string) map[string]any {
 	if captured == nil {
 		t.Fatal("假上游没收到请求，出站报文无从断言")
 	}
-	return captured
+	return captured, rec
 }
 
 // TestMaxContextFieldSwitchesModelAndFunction max_context:true 时出站要同时换
@@ -145,6 +152,42 @@ func TestMaxContextFieldSwitchesModelAndFunction(t *testing.T) {
 	// config_name 保持裸名：上游是「config_name 找配置、model 找配置里的变体」这个形状。
 	if got["config_name"] != "glm-5.2" {
 		t.Errorf("出站 config_name=%v，期望裸名 glm-5.2", got["config_name"])
+	}
+}
+
+// TestMaxEvidenceTellsPanelWhatWasSent 面板测速页要显示「Max 上下文生效了吗」，而这件事
+// 客户端从 200 里看不出来：2026-12-01 实测 SSE 与非流式回执的 model 都是入站原名、
+// usage 不带任何窗口信息。唯一能对外说的是网关自己写下的出站事实，这一行必须如实。
+func TestMaxEvidenceTellsPanelWhatWasSent(t *testing.T) {
+	installCatalog(t, maxModel())
+	_, rec := chatRun(t, Config{}, `{"model":"glm-5.2","max_context":true,
+		"messages":[{"role":"user","content":"hi"}]}`)
+
+	if got, want := rec.Header().Get(maxEvidenceHeader), "applied; model=glm-5.2__max; function="+DefaultMaxFunction; got != want {
+		t.Errorf("Max 已改写的回执=%q，期望 %q", got, want)
+	}
+}
+
+// TestMaxEvidenceSaysIgnored 上游没声明更大窗口时要如实写 ignored：面板据此显示
+// 「未生效」，而不是因为勾了 checkbox 就报「生效」。
+func TestMaxEvidenceSaysIgnored(t *testing.T) {
+	installCatalog(t, plainModel())
+	_, rec := chatRun(t, Config{}, `{"model":"glm-5.2","max_context":true,
+		"messages":[{"role":"user","content":"hi"}]}`)
+
+	if got := rec.Header().Get(maxEvidenceHeader); got != "ignored" {
+		t.Errorf("忽略的回执=%q，期望 ignored", got)
+	}
+}
+
+// TestNoMaxEvidenceWithoutMax 没开 Max 的请求不留回执：面板据此区分「没请求」与「未生效」。
+func TestNoMaxEvidenceWithoutMax(t *testing.T) {
+	installCatalog(t, maxModel())
+	_, rec := chatRun(t, Config{}, `{"model":"glm-5.2",
+		"messages":[{"role":"user","content":"hi"}]}`)
+
+	if got := rec.Header().Get(maxEvidenceHeader); got != "" {
+		t.Errorf("没开 Max 却留了回执: %q", got)
 	}
 }
 

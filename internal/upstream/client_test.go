@@ -2,9 +2,16 @@ package upstream
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/asn1"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
 	"net/http"
 	"strings"
 	"sync"
@@ -84,14 +91,14 @@ func testClient(fn rtFunc) *Client {
 
 func TestRefreshTokenExchange(t *testing.T) {
 	c := testClient(func(r *http.Request) (*http.Response, error) {
-		if !strings.HasSuffix(r.URL.Path, EpExchange) {
+		if !strings.HasSuffix(r.URL.Path, EpExchangeV3) {
 			return nil, errors.New("wrong path: " + r.URL.Path)
 		}
 		if r.Header.Get("Content-Type") != "application/json" {
 			return nil, errors.New("missing content-type")
 		}
 		body, _ := io.ReadAll(r.Body)
-		if !bytes.Contains(body, []byte(`"ClientID":"en1oxy7wnw8j9n"`)) || !bytes.Contains(body, []byte(`"RefreshToken":"oldrt"`)) {
+		if !bytes.Contains(body, []byte(`"ClientID":"ono9krqynydwx5"`)) || !bytes.Contains(body, []byte(`"RefreshToken":"oldrt"`)) {
 			return nil, errors.New("bad body: " + string(body))
 		}
 		return jsonResp(200, `{"Result":{"Token":"newat","RefreshToken":"newrt","TokenExpireAt":1786805537,"TokenExpireDuration":1209600}}`), nil
@@ -164,7 +171,9 @@ func TestRefreshTokenIfNeededRefreshesExpired(t *testing.T) {
 	}
 }
 
-func TestRefreshTokenUsesAuthApiHost(t *testing.T) {
+func TestRefreshTokenPrefersUGHostForCN(t *testing.T) {
+	// 国内版的新换票端点（/trae/api/v3/oauth/ExchangeToken）挂在 api.trae.cn（=> UgHost）上。
+	// 老号文件里的 ApiHost 是 api.trae.com.cn 那套旧 host 的遗产，只能兜底。
 	var gotHost string
 	c := testClient(func(r *http.Request) (*http.Response, error) {
 		gotHost = r.URL.Scheme + "://" + r.URL.Host
@@ -174,9 +183,126 @@ func TestRefreshTokenUsesAuthApiHost(t *testing.T) {
 	if err := c.RefreshToken(a); err != nil {
 		t.Fatal(err)
 	}
-	if gotHost != "https://custom.example" {
-		t.Errorf("host=%s want auth.apiHost", gotHost)
+	if gotHost != "https://ug.example" {
+		t.Errorf("host=%s want ug host（新端点只在 ug 域上）", gotHost)
 	}
+}
+
+func TestRefreshTokenFallsBackToApiHostWhenUGHasNoRoute(t *testing.T) {
+	// 404 只说明「这个域上没有这条路径」，换域再试一次即可；把它当凭证失效会把好号全下线。
+	var hosts []string
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		host := r.URL.Scheme + "://" + r.URL.Host
+		hosts = append(hosts, host)
+		if host == "https://ug.example" {
+			return jsonResp(404, `{"message":"not found"}`), nil
+		}
+		return jsonResp(200, `{"Result":{"Token":"newat"}}`), nil
+	})
+	a := &auth.Auth{AccessToken: "at", RefreshToken: "rt", ExpiresAt: 1, ApiHost: "https://custom.example"}
+	if err := c.RefreshToken(a); err != nil {
+		t.Fatal(err)
+	}
+	if len(hosts) != 2 || hosts[0] != "https://ug.example" || hosts[1] != "https://custom.example" {
+		t.Errorf("hosts=%v want [ug custom]", hosts)
+	}
+}
+
+func TestRefreshTokenSendsNewProtocolBody(t *testing.T) {
+	// 新协议的硬要求，逐条钉住：ClientSecret 为空串、带 IDEVersion、DeviceInfo 12 项齐全、
+	// DeviceProof.Timestamp 是数字、Nonce 32 hex、签名能被 DevicePublicKey 验过。
+	var raw map[string]any
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		if !strings.HasSuffix(r.URL.Path, EpExchangeV3) {
+			t.Errorf("path=%s want %s", r.URL.Path, EpExchangeV3)
+		}
+		b, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(b, &raw); err != nil {
+			t.Errorf("body not json: %v", err)
+		}
+		return jsonResp(200, `{"Result":{"Token":"newat","RefreshToken":"newrt"}}`), nil
+	})
+	a := &auth.Auth{RefreshToken: "rt", ExpiresAt: 1, DeviceID: "560066951127754", MachineID: "m1"}
+	if err := c.RefreshToken(a); err != nil {
+		t.Fatal(err)
+	}
+	if a.AccessToken != "newat" || a.RefreshToken != "newrt" {
+		t.Errorf("tokens not updated: %+v", a)
+	}
+	// 密钥对必须留在账号上（下一步要落盘）：丢了它这枚票就再也换不动。
+	if a.DevicePrivateKey == "" || a.DevicePublicKey == "" {
+		t.Fatal("device keypair not persisted on Auth")
+	}
+	if got := raw["ClientSecret"]; got != "" {
+		t.Errorf("ClientSecret=%v want empty string", got)
+	}
+	if got := raw["IDEVersion"]; got != UABaseVersion {
+		t.Errorf("IDEVersion=%v want %s", got, UABaseVersion)
+	}
+	info, ok := raw["DeviceInfo"].(map[string]any)
+	if !ok {
+		t.Fatal("no DeviceInfo")
+	}
+	for _, k := range []string{"DeviceID", "MachineID", "PlatformCode", "DeviceType", "DeviceName",
+		"DeviceModel", "ClientVersion", "DevicePublicKey", "DeviceBrand", "DeviceCPU", "OSInfo", "OSVersion"} {
+		if v, ok := info[k]; !ok || v == nil || v == "" {
+			t.Errorf("DeviceInfo.%s missing/empty", k)
+		}
+	}
+	if info["DeviceID"] != "560066951127754" {
+		t.Errorf("DeviceInfo.DeviceID=%v 被改写了（换设备号＝作废这枚票）", info["DeviceID"])
+	}
+	proof, ok := raw["DeviceProof"].(map[string]any)
+	if !ok {
+		t.Fatal("no DeviceProof")
+	}
+	ts, isNum := proof["Timestamp"].(float64)
+	if !isNum {
+		t.Fatalf("DeviceProof.Timestamp=%T want number（传字符串上游回 400 expected int）", proof["Timestamp"])
+	}
+	nonce, _ := proof["Nonce"].(string)
+	if len(nonce) != 32 {
+		t.Errorf("Nonce=%q want 32 hex", nonce)
+	}
+	sig, _ := proof["Signature"].(string)
+	if sig == "" {
+		t.Fatal("empty signature")
+	}
+	// 用公钥验签：验证 message 的拼法确实与客户端一致（不一致的话上游只会说 20405，
+	// 本地这条断言能把「签了但签错」和「根本没签」分开）。
+	if err := verifyProof(a.DevicePublicKey, int64(ts), nonce, sig, c.ClientID); err != nil {
+		t.Errorf("signature verify: %v", err)
+	}
+}
+
+// verifyProof 用 SPKI 公钥验 DeviceProof 签名（测试侧，不参与生产逻辑）。
+func verifyProof(pubPEM string, ts int64, nonce, sigB64, clientID string) error {
+	block, _ := pem.Decode([]byte(pubPEM))
+	if block == nil {
+		return errors.New("bad pem")
+	}
+	pk, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		return err
+	}
+	ec, ok := pk.(*ecdsa.PublicKey)
+	if !ok {
+		return errors.New("not ec")
+	}
+	der, err := base64.StdEncoding.DecodeString(sigB64)
+	if err != nil {
+		return err
+	}
+	var parsed struct{ R, S *big.Int }
+	if _, err := asn1.Unmarshal(der, &parsed); err != nil {
+		return err
+	}
+	msg := auth.ProofMessage(http.MethodPost, EpExchangeV3, clientID, "rt", ts, nonce)
+	digest := sha256.Sum256([]byte(msg))
+	if !ecdsa.Verify(ec, digest[:], parsed.R, parsed.S) {
+		return errors.New("signature mismatch")
+	}
+	return nil
 }
 
 func TestChatStreamSendsHeadersAndRewritesBody(t *testing.T) {
@@ -344,7 +470,7 @@ func TestCheckinStatusAndClaim(t *testing.T) {
 func TestExchangeRejectIsExplainedAndSessionDead(t *testing.T) {
 	body := `{"ResponseMetadata":{"Error":{"Code":"10101","Data":{"__Message.error":"refresh token is not matched to the client"},"Message":"无效参数：{__Message.field}."}},"StandardCode":"040004"}`
 	c := testClient(func(r *http.Request) (*http.Response, error) {
-		if !strings.HasSuffix(r.URL.Path, EpExchange) {
+		if !strings.HasSuffix(r.URL.Path, EpExchangeV3) {
 			return nil, errors.New("不是换票端点: " + r.URL.Path)
 		}
 		return jsonResp(http.StatusBadRequest, body), nil
@@ -360,8 +486,12 @@ func TestExchangeRejectIsExplainedAndSessionDead(t *testing.T) {
 	if !strings.Contains(ue.Msg, "重新登录") {
 		t.Errorf("没带出处置人话: %q", ue.Msg)
 	}
+	// 10101 要顺手报出生效的 client_id：改歪了设置页时，错误里就能看出来。
+	if !strings.Contains(ue.Msg, ClientID) {
+		t.Errorf("10101 提示没带出生效 ClientID(%s): %q", ClientID, ue.Msg)
+	}
 	// 只有带引号的码才算：别的数字串里恰好含这几位时不许误报。
-	if h := exchangeRejectHint(`{"trace":"a10101b"}`); h != "" {
+	if h := exchangeRejectHint(`{"trace":"a10101b"}`, "ono9krqynydwx5"); h != "" {
 		t.Errorf("未加引号的数字串被误认成换票码: %q", h)
 	}
 }
@@ -468,7 +598,8 @@ func TestPickOfficialModels(t *testing.T) {
 // 2026-10-15 更新过 wantAgentHost（trae-api-cn → api5-normal）：这是**域迁移**不是口径漂移，
 // 官方客户端（Trae CN 1.1.3）已全量换域，旧域名当时仍返回 401 而非 404。同批实测确认
 // function / AppID / ClientID / 路径 / 版本码全部**未变**，模型表在新域名上逐字一致。
-// ClientID 尤其不能动：refresh token 按 ClientID 铸，跨档换票恒 400 10101（见 constants.go）。
+// 换票 ClientID 是例外：v3 ExchangeToken 要求 TRAE.stable（ono9krqynydwx5），
+// refresh token 按它铸造，跨档换票恒 10101（见 constants.go 的注释与实测记录）。
 func TestWorkChannelIdentityFrozen(t *testing.T) {
 	const (
 		wantFunction  = "solo_work_lite"
@@ -477,8 +608,10 @@ func TestWorkChannelIdentityFrozen(t *testing.T) {
 		wantChatPath  = "/api/agent/v3/llm_utils_chat"
 		wantModelPath = "/api/ide/v1/get_detail_param"
 		wantAppID     = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
-		wantClientID  = "en1oxy7wnw8j9n"
-		wantVerCode   = "20260924"
+		// 换票走 TRAE.stable（IDE 档）：v3 ExchangeToken 把 clientId 签进 DeviceProof，
+		// 与 refreshToken 的签发档位不一致就是 10101。对话通道的其它身份仍是 SOLO 档。
+		wantClientID = "ono9krqynydwx5"
+		wantVerCode  = "20260924"
 	)
 	if Function != wantFunction {
 		t.Errorf("function=%q want %q（换掉就是另一条产品线）", Function, wantFunction)
@@ -489,8 +622,11 @@ func TestWorkChannelIdentityFrozen(t *testing.T) {
 	if EpChat != wantChatPath || EpModels != wantModelPath {
 		t.Errorf("paths: chat=%q models=%q", EpChat, EpModels)
 	}
-	if AppID != wantAppID || ClientID != wantClientID {
-		t.Errorf("appid=%q clientid=%q（都应是 SOLO 的）", AppID, ClientID)
+	if AppID != wantAppID {
+		t.Errorf("appid=%q want %q（换成 IDE 档就是另一条产品线）", AppID, wantAppID)
+	}
+	if ClientID != wantClientID {
+		t.Errorf("clientid=%q want %q（换票 ClientID 漂了就会 10101 ClientID 不匹配）", ClientID, wantClientID)
 	}
 	if IdeVersionCode != wantVerCode {
 		t.Errorf("版本码=%q：它是上游的放量开关，往下调 k3 等模型会重新被门控", IdeVersionCode)

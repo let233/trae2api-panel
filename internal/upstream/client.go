@@ -4,6 +4,7 @@ package upstream
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -212,7 +213,8 @@ type Client struct {
 	AgentHostIntl string // https://a0ai-api-sg.byteintlapi.com
 	UgHost        string // https://api.trae.cn
 	OAuthHost     string // https://api.trae.com.cn
-	ClientID      string // en1oxy7wnw8j9n
+	ClientID      string // ono9krqynydwx5（TRAE.stable；面板 upstream.client_id 可热改）
+	clientIDMu    sync.RWMutex
 
 	// ── agent 基址的动态发现（见 domains.go）────────────────────────────
 	// hostMu 保护下面四个：DiscoverHosts 在后台写，请求路径并发读。
@@ -227,11 +229,44 @@ type Client struct {
 	// 不受热改的 120s 运行期超时影响，也不占用 HTTP 那套长超时语义。
 	discoveryCli *http.Client
 
+	// ── 域名自动发现的运行态（热改开关/周期用，见 domains.go）────────────
+	// discMu 保护下面这组：SetHostDiscovery 与后台 goroutine 都在碰它们。
+	discMu       sync.Mutex
+	discCtx      context.Context
+	discStop     chan struct{}
+	discDone     chan struct{}
+	discRunning  bool
+	discInterval time.Duration
+
 	// BalanceCli 余额/积分包查询专用客户端：独立 Transport + 短超时，
 	// 不被 SSE 长流的连接池占满饿死（packages / balance refresh 在高并发
 	// chat 期间曾被堵到 30s+ 超时，4 个号全失败）。
 	// 公开字段：测试要往这塞自定义 Transport（同 HTTP/StreamHTTP 的惯例）。
 	BalanceCli *http.Client
+}
+
+// ClientIDValue 换票用的 client_id。面板热改会写这个字段，而换票请求并发读它，
+// 所以走锁；空值回落内置常量（TRAE.stable），绝不让空串带着签名发出去。
+func (c *Client) ClientIDValue() string {
+	if c == nil {
+		return ClientID
+	}
+	c.clientIDMu.RLock()
+	defer c.clientIDMu.RUnlock()
+	if strings.TrimSpace(c.ClientID) == "" {
+		return ClientID
+	}
+	return c.ClientID
+}
+
+// SetClientID 覆盖换票 client_id（空 = 回落内置常量）。热生效：写锁只覆盖赋值。
+func (c *Client) SetClientID(id string) {
+	if c == nil {
+		return
+	}
+	c.clientIDMu.Lock()
+	defer c.clientIDMu.Unlock()
+	c.ClientID = strings.TrimSpace(id)
 }
 
 // New 生产默认值。配置连接池减少 TLS 握手。
@@ -361,17 +396,27 @@ func (c *Client) RefreshTokenIfNeeded(a *auth.Auth, skew time.Duration) (bool, e
 // 「凭据该重录」说成「网络抖动」，处置完全不同。码值与解释来自 chevy222/app-cf-checkin
 // 与 L0NE-6/Trae-AutoCheckin 的真机实测对照。
 var exchangeRejectHints = map[string]string{
-	"10101": "refreshToken 与换票的客户端不匹配（旧版取票或 SOLO 线签发的票；同一账号被别处轮换过也会），重新登录取一次凭据即可",
-	"20101": "refreshToken 已失效或被轮换掉（同一账号别在多处同时刷新），重新登录取一次凭据即可",
-	"20403": "refreshToken 与设备不匹配（票不是这份设备资料签发的），重新登录取一次凭据即可",
-	"20405": "上游要求设备证明（新版换票校验），当前请求没有设备签名，重新登录也解决不了",
+	"20403": "这枚 refreshToken 绑在**另一台设备**上（device_id 或设备密钥对不上），本机这把钥匙解不开。只能重新登录，或用装着该号的原机 Trae CN 客户端的凭据导入（私钥要与票一起来）",
+	"20101": "refreshToken 已失效（同一账号在别处刷新会把它轮换掉），重新登录一次即可",
+	"20401": "refreshToken 需要重新授权，重新登录一次即可",
+	"20315": "refreshToken 已失效，重新登录一次即可",
+	"20324": "refreshToken 被上游注销（登出或换了设备），重新登录一次即可",
+	"20125": "refreshToken 被上游注销（登出或换了设备），重新登录一次即可",
+	"20126": "refreshToken 被上游注销（登出或换了设备），重新登录一次即可",
+	"10101": "refreshToken 与换票的 ClientID 不匹配（旧版取票或 SOLO 线签发的票），重新登录一次即可",
+	"20405": "上游要求设备证明，而请求里没带 DeviceProof（旧协议残留）",
 }
 
 // exchangeRejectHint 从 4xx 响应体里认出上面那几个码，认不出返回空。
 // 只认带引号的形态（`"Code":"10101"`），避免别的数字串里恰好含这几位。
-func exchangeRejectHint(body string) string {
+func exchangeRejectHint(body, clientID string) string {
 	for code, hint := range exchangeRejectHints {
 		if strings.Contains(body, `"`+code+`"`) {
+			// 10101 的处置取决于「用的是哪个 client_id」：把生效值一并抛出来，
+			// 用户不用翻设置页就能判断是不是被改歪了（改成别档就全量 10101）。
+			if code == "10101" && clientID != "" {
+				hint += "（本次用的 ClientID：" + clientID + "）"
+			}
 			return hint
 		}
 	}
@@ -379,66 +424,239 @@ func exchangeRejectHint(body string) string {
 }
 
 // refreshLocked 是 RefreshToken 的持锁内部实现；调用方必须已持有 a 写锁。
+//
+// 走**新版**换票接口（客户端 1.107.x：POST /trae/api/v3/oauth/ExchangeToken）。body 必须带
+// IDEVersion + DeviceInfo（12 项齐全）+ DeviceProof（ECDSA P-256/SHA-256，DER 再 base64）；
+// 少 DeviceProof 是 20405，设备对不上是 20403 —— 两条实测都验过。旧的 cloudide 协议
+// （ClientSecret "-" / UserID ""）上游已不认，只留常量当历史对照。
+//
 // 任何失败路径都不改写 a 字段，保证旧 refreshToken 可重试。
 func (c *Client) refreshLocked(a *auth.Auth) error {
 	if strings.TrimSpace(a.RefreshToken) == "" {
-		return fmt.Errorf("no refreshToken")
+		// 用哨兵错误而不是一句裸文本：调用方要能把它判成「凭证级失效」一次性下线，
+		// 否则同一句 "no refreshToken" 会在每次签到/保活时重复弹，用户永远等不到处置。
+		// token-only 号是**正常**号（Trae2api-cn 的 add_account 就是这样存的：只认 Token），
+		// 它本来就不靠换票活着，所以这里的措辞不能再说「重新登录导凭据」——
+		// 对用户唯一有效的动作是「拿一枚新 Token 重新加号」。
+		return fmt.Errorf("%w：这个号只有 Token、没有 refreshToken；token-only 号不靠换票，Token 过期后在面板「添加账号」粘贴新的 Token 即可", ErrNoRefresh)
 	}
-	host := a.ApiHost
-	if host == "" {
-		host = c.oauthBase()
+	// device_id 与密钥对必须与 refreshToken 同源：缺什么补什么，已有的**绝不覆盖**
+	// （覆盖 = 换设备 = 这枚票当场作废，20403）。
+	if err := a.EnsureDeviceLocked(); err != nil {
+		return fmt.Errorf("设备身份不可用: %w", err)
 	}
-	body := map[string]any{
-		"ClientID":     c.ClientID,
+	ts := time.Now().Unix()
+	nonce, err := auth.NewNonce(16)
+	if err != nil {
+		return err
+	}
+	// 待签串里的 path/clientID/refreshToken/ts 必须与 body 里发的逐字一致，否则签名无效。
+	clientID := c.ClientIDValue()
+	sig, err := auth.SignDeviceProof(a.DevicePrivateKey, http.MethodPost, EpExchangeV3, clientID, a.RefreshToken, ts, nonce)
+	if err != nil {
+		return fmt.Errorf("设备证明签名失败: %w", err)
+	}
+	body, err := json.Marshal(map[string]any{
+		"ClientID":     clientID,
+		"ClientSecret": "",
 		"RefreshToken": a.RefreshToken, // 已持 a 写锁，直接读
-		"ClientSecret": "-",
-		"UserID":       "",
-	}
-	raw, _ := json.Marshal(body)
-	req, err := http.NewRequest(http.MethodPost, host+EpExchange, bytes.NewReader(raw))
+		"IDEVersion":   ideVersionForExchange(),
+		"DeviceInfo":   deviceInfoBody(a),
+		"DeviceProof": map[string]any{
+			"Signature": sig,
+			"Timestamp": ts, // 必须是数字：传字符串上游回 400 expected int, actual timestamp (string)
+			"Nonce":     nonce,
+		},
+	})
 	if err != nil {
 		return err
 	}
-	OAuthHeaders(req)
-	data, err := c.doJSON(req)
-	if err != nil {
-		// 换票被拒：把 4xx 真因翻成人话。Classify 只给类别（400 → client），既不告诉运维
-		// 「这号该重登」，也不该拿它去降权——refreshToken 用不了是凭证级问题，归 SessionDead。
-		var ue *Error
-		if errors.As(err, &ue) {
-			if h := exchangeRejectHint(ue.Msg); h != "" {
-				return &Error{Kind: ErrSessionDead, Status: ue.Status, Msg: h}
-			}
+	var (
+		data json.RawMessage
+		last error
+	)
+	hosts := c.exchangeHosts(a)
+	for i, host := range hosts {
+		data, last = c.postExchange(host, body)
+		// 只有「这个域上没有这条路径」值得换域重试；400/401 是凭证问题，换域名照样被拒。
+		if last != nil && i+1 < len(hosts) && exchangeHostRetryable(last) {
+			continue
 		}
-		return err
+		break
+	}
+	if last != nil {
+		return c.exchangeError(last)
 	}
 	var resp struct {
-		Result struct {
-			Token         string `json:"Token"`
-			TokenExpireAt any    `json:"TokenExpireAt"` // 见 msField：上游两种形状都在用
-			// 下面两个按数字解析：只见过数字形态，不做额外兼容。
-			TokenExpireDuration int64  `json:"TokenExpireDuration"`
-			RefreshToken        string `json:"RefreshToken"`
-			RefreshExpireAt     int64  `json:"RefreshExpireAt"`
-		} `json:"Result"`
+		Result exchangeResult `json:"Result"`
 	}
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return fmt.Errorf("exchange parse: %w", err)
 	}
-	if resp.Result.Token == "" {
+	res := resp.Result
+	if res.Token == "" {
+		// 少数网关把结果摊在顶层（v3 早期实验接口就是这样）。两种形状都认，别把「形状变了」
+		// 当成「换票失败」——那会让整池账号在换票成功后仍被判死。
+		var flat exchangeResult
+		if json.Unmarshal(data, &flat) == nil && flat.Token != "" {
+			res = flat
+		}
+	}
+	if res.Token == "" {
 		return fmt.Errorf("refresh_failed: no token in response — re-login required")
 	}
-	a.AccessToken = resp.Result.Token
-	if resp.Result.RefreshToken != "" {
-		a.RefreshToken = resp.Result.RefreshToken
+	a.AccessToken = res.Token
+	if res.RefreshToken != "" {
+		a.RefreshToken = res.RefreshToken // 每次换票都轮换，新值不落盘就等于丢票
 	}
 	// 过期时间：优先 TokenExpireAt（上游返回毫秒，需归一化为 Unix 秒）
-	if ms := msField(resp.Result.TokenExpireAt); ms > 0 {
+	if ms := msField(res.TokenExpireAt); ms > 0 {
 		a.ExpiresAt = normalizeExpiresAt(ms)
-	} else if resp.Result.TokenExpireDuration > 0 {
-		a.ExpiresAt = time.Now().Add(time.Duration(resp.Result.TokenExpireDuration) * time.Second).Unix()
+	} else if res.TokenExpireDuration > 0 {
+		a.ExpiresAt = time.Now().Add(time.Duration(res.TokenExpireDuration) * time.Second).Unix()
 	}
 	return nil
+}
+
+// exchangeResult 换票响应里 Result 的形状（v3 与老接口同形）。
+type exchangeResult struct {
+	Token         string `json:"Token"`
+	TokenExpireAt any    `json:"TokenExpireAt"` // 见 msField：上游两种形状都在用
+	// 下面两个按数字解析：只见过数字形态，不做额外兼容。
+	TokenExpireDuration int64  `json:"TokenExpireDuration"`
+	RefreshToken        string `json:"RefreshToken"`
+	RefreshExpireAt     int64  `json:"RefreshExpireAt"`
+}
+
+// postExchange 打一次换票请求（DeviceProof 已经签好放在 body 里）。
+func (c *Client) postExchange(host string, body []byte) (json.RawMessage, error) {
+	req, err := http.NewRequest(http.MethodPost, host+EpExchangeV3, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	OAuthHeaders(req)
+	return c.doJSON(req)
+}
+
+// exchangeHostRetryable 该错误是否值得换一个域再试：只有「这个域没这条路径」。
+func exchangeHostRetryable(err error) bool {
+	var ue *Error
+	if !errors.As(err, &ue) {
+		return false
+	}
+	return ue.Status == http.StatusNotFound || ue.Status == http.StatusMethodNotAllowed
+}
+
+// exchangeHosts 换票候选基址（按顺序试，去重）。
+//
+// 国内：新端点实测挂在 api.trae.cn（ugBase）上；老号文件里的 ApiHost 是
+// api.trae.com.cn，只作兜底。国际版反过来——ApiHost 就是它自己的 api 域。
+func (c *Client) exchangeHosts(a *auth.Auth) []string {
+	var out []string
+	add := func(h string) {
+		h = strings.TrimRight(strings.TrimSpace(h), "/")
+		if h == "" {
+			return
+		}
+		for _, v := range out {
+			if v == h {
+				return
+			}
+		}
+		out = append(out, h)
+	}
+	if a.Realm() == auth.RealmIntl {
+		add(a.ApiHost)
+		add(c.oauthBase())
+		add(UgHostIntl)
+		return out
+	}
+	add(c.ugBase())
+	add(a.ApiHost)
+	add(c.oauthBase())
+	return out
+}
+
+// exchangeError 把换票失败翻成一句能照着处置的错误。
+//
+// 两类都要归到 ErrSessionDead（凭证级失效）：认得业务码的按码给处置，认不出的 401/403
+// 也是「这枚票不能用了」，不能当成网络抖动去降权重试。
+func (c *Client) exchangeError(err error) error {
+	var ue *Error
+	if errors.As(err, &ue) {
+		if h := exchangeRejectHint(ue.Msg, c.ClientIDValue()); h != "" {
+			return &Error{Kind: ErrSessionDead, Status: ue.Status, Msg: h}
+		}
+		if ue.Status == http.StatusUnauthorized || ue.Status == http.StatusForbidden {
+			return &Error{Kind: ErrSessionDead, Status: ue.Status,
+				Msg: "上游拒绝了这枚 refreshToken（HTTP " + strconv.Itoa(ue.Status) + "）：" + ue.Msg}
+		}
+	}
+	return err
+}
+
+// BanReason 生成写进账号状态的一句话下线原因（面板「状态」列直接展示）。
+//
+// 带上 HTTP 状态是为了排障时能一眼分开「上游 401 判死」和「换票 400 被拒」；
+// 文案里明确写「重新登录后启用」，因为这类号只能重登，没有任何自动复活路径。
+func BanReason(err error) string {
+	if errors.Is(err, ErrNoRefresh) {
+		return "Token 已过期且没有 refreshToken：到面板「添加账号」粘贴一枚新的 Token 重新加入"
+	}
+	var ue *Error
+	if errors.As(err, &ue) && ue.Status > 0 {
+		return "HTTP " + strconv.Itoa(ue.Status) + " 凭证失效，已下线（重新登录后启用）"
+	}
+	return "凭证失效，已下线（重新登录后启用）"
+}
+
+// ErrNoRefresh 表示账号里没有 refreshToken（只剩 accessToken 或字段名没被认出来）。
+//
+// 它与 401 一样是**确定性的**：不动凭据永远不会自己好，所以走同一条立即下线路径，
+// 只是面板上的原因不同（提示去重新登录导凭据，而不是「上游拒绝」）。
+var ErrNoRefresh = errors.New("no refreshToken")
+
+// IsCredentialDead 报告 err 是否属于「凭证级失效」（换票被拒 / 401 / 账号被吊销 / 没有 RT）。
+// 面板与调度器据此**立即**下线账号：一次就够，不再等连续 N 次。
+func IsCredentialDead(err error) bool {
+	// 没有 refreshToken 与上游 401 同属「凭据废了、重试无意义」：都要一次性下线，
+	// 否则每次保活都会再弹一遍同样的报错，把面板日志刷成噪音。
+	if errors.Is(err, ErrNoRefresh) {
+		return true
+	}
+	var ue *Error
+	return errors.As(err, &ue) && ue.Kind == ErrSessionDead
+}
+
+// ideVersionForExchange 换票 body 里的 IDEVersion。
+//
+// 客户端发的是 APP_VERSION（1.107.1），**不是**头部那个 x-app-version（3.4.11）：
+// 两个号在客户端里本来就是不同的量。运维显式钉版本时跟随钉死值，方便对拍。
+func ideVersionForExchange() string {
+	if ov := identOverrideVersion(); ov != "" {
+		return ov
+	}
+	return UABaseVersion
+}
+
+// deviceInfoBody 组 DeviceInfo（12 项，逐字对齐客户端 device_info()）。
+// 少一项上游就按「设备不一致」拒（20403），所以这里不做省略。
+func deviceInfoBody(a *auth.Auth) map[string]any {
+	desc := a.DeviceDescValue()
+	return map[string]any{
+		"DeviceID":        a.DeviceID,
+		"MachineID":       a.MachineID,
+		"PlatformCode":    "IDE_PC",
+		"DeviceType":      "PC",
+		"DeviceName":      desc.Name,
+		"DeviceModel":     desc.Model,
+		"ClientVersion":   UABaseVersion,
+		"DevicePublicKey": a.DevicePublicKey,
+		"DeviceBrand":     desc.Brand,
+		"DeviceCPU":       desc.CPU,
+		"OSInfo":          desc.OSInfo,
+		"OSVersion":       desc.OSVer,
+	}
 }
 
 // msField 取毫秒时间戳字段：数字与字符串都在用（agent2api 实测中国版回的是字符串）。
@@ -1885,6 +2103,16 @@ func setHeaderTimeout(hc *http.Client, d time.Duration) {
 }
 
 // GetUserInfo 查询账号信息（登录用）。
+// DefaultApiHost 是这个客户端配置的国内 OAuth/API base：优先实例字段（测试/自建部署会把它
+// 指向别的上游），否则用内置常量。登录落盘时用它，别再直接引用包级常量——那会让注入的
+// 假上游收不到请求，测试和私有部署都得改代码。
+func (c *Client) DefaultApiHost() string {
+	if strings.TrimSpace(c.OAuthHost) != "" {
+		return c.OAuthHost
+	}
+	return OAuthHost
+}
+
 func (c *Client) GetUserInfo(a *auth.Auth) (uid, nickname, enterpriseID string, err error) {
 	host := a.ApiHost
 	if host == "" {

@@ -23,16 +23,15 @@ const (
 	UgHost      = "https://api.trae.cn"
 	OAuthHost   = "https://api.trae.com.cn"
 	ConsoleHost = "https://www.trae.cn"
-	// ClientID 保持 SOLO 档，**不要**改成 IDE 档的 ono9krqynydwx5。
+	// ClientID 用 **IDE/TRAE.stable 档**：v3 换票（ExchangeToken）的 DeviceProof 签名
+	// message 里含 clientId，body 里也带，refresh token 与它**严格绑定**——
+	// 跨档配对 → 400 10101「refreshToken 与换票的 ClientID 不匹配」。
 	//
-	// 2026-10-15 实测：refresh token 与 ClientID **严格绑定**。同一枚令牌，
-	// 配对正确 → 200；跨档配对 → 400 10101「无效参数」。2×2 全交叉矩阵在两个
-	// host 上、正序倒序各跑一遍，结果一致（BoundDeviceID 也分档：SOLO 28x5y7nrx6rlq5 /
-	// IDE 6194p600l8je46）。
-	// ⇒ 本仓所有已有账号的 token 都是 SOLO 档登录铸出来的，改成 IDE 档会让**全部账号**
-	// 换票失败。SOLO 档本身健在：GetPCAuthCode 两档都 200，伪造 client_id 才 400
-	// 「Invalid client.」（有区分力的对照）。
-	ClientID = "en1oxy7wnw8j9n" // SOLO stable
+	// 2026-10-15 的 2×2 交叉实测给出两档对照（BoundDeviceID 也分档：
+	// SOLO 28x5y7nrx6rlq5 / IDE 6194p600l8je46）；2026-11 的 Trae CN 1.107.1 客户端
+	// 与逆向仓库 D:c	rae_cn逆向 的 config.py 都用这一档（TRAE.stable），
+	// 拿它换票才通。面板里可用 upstream.client_id 覆盖（热生效）。
+	ClientID = "ono9krqynydwx5" // TRAE.stable (IDE)
 	AppID    = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
 	// IdeVersionCode 是上游的**放量开关**，不是装饰：
 	//   20260716 → 表 39 条、kimi-k3 的 access.identity_list=[2,3,100]（免费档被挡）
@@ -72,7 +71,7 @@ const (
 	// 与实际调度地址分离，复刻时必须照抄逻辑域名，不能拿 req.URL.Host 拼。
 	//
 	// 值 = 前缀 + 同一条 path，见 soloReferer。
-	RefererBaseCN  = "https://trae-api-cn.mchost.guru"
+	RefererBaseCN   = "https://trae-api-cn.mchost.guru"
 	RefererBaseIntl = "https://coresg-normal.trae.ai"
 
 	Function = "solo_work_lite"
@@ -88,8 +87,11 @@ const (
 	// EpModelsBatch 客户端**模型选择器**用的批量端点：一次要 7 个 function，每组一份配置表。
 	// 与单 function 的 EpModels 是两个视图（可见性标志与上下文口径都不同），
 	// 见 fetchBatchCatalog 的说明。同一 host 上并存，客户端走这个。
-	EpModelsBatch   = "/api/ide/v1/batch_get_detail_param"
-	EpExchange      = "/cloudide/api/v3/trae/oauth/ExchangeToken"
+	EpModelsBatch = "/api/ide/v1/batch_get_detail_param"
+	EpExchange    = "/cloudide/api/v3/trae/oauth/ExchangeToken"
+	// EpExchangeV3 新版换票端点（客户端 1.107.x 起）：要 DeviceInfo + DeviceProof，
+	// 且 refreshToken 与签发它的设备密钥对强绑定（换设备 = 20403）。
+	EpExchangeV3    = "/trae/api/v3/oauth/ExchangeToken"
 	EpUserInfo      = "/cloudide/api/v3/trae/GetUserInfo"
 	EpCheckinStatus = "/trae/api/v2/ug/checkin_credits/status"
 	EpCheckinClaim  = "/trae/api/v2/ug/checkin_credits/claim"

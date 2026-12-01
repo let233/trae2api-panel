@@ -14,6 +14,10 @@ config.json
 /tw2api
 /server
 /hellocap
+/trae2api.exe
+
+# 面板截图（README 之外的个人留档，不入库）
+/shots/
 
 # 文档(doc 排除上传): 本地 md 不入库,README 除外
 *.md

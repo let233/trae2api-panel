@@ -160,13 +160,46 @@ button.ghost { background: transparent; }
 button.danger { color: var(--bad); }
 button.danger:hover:not(:disabled) { border-color: var(--bad); }
 button.xs { padding: 3.5px 9px; font-size: 12.5px; border-radius: 6px; }
+/* 账号池工具栏：分组分段控件。同组共用一个描边、内部只留一条 1px 分隔线，
+   一眼能分出「签到 / 额度 / 导出」三类动作；比原来一排等重灰按钮清爽得多。 */
+.tbar { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.tb-grp {
+  display: inline-flex; align-items: stretch; overflow: hidden;
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: 8px;
+}
+.tb-grp > .tb {
+  border: 0; border-radius: 0; background: transparent;
+  padding: 5px 10px; font-size: 12.5px; color: var(--ink-2); line-height: 1.45;
+  white-space: nowrap;
+}
+.tb-grp > .tb + .tb,
+.tb-grp > .tb + select,
+.tb-grp > select + .tb { border-left: 1px solid var(--line); }
+.tb-grp > .tb:hover:not(:disabled) { background: rgba(91,124,250,.12); color: var(--ink); border-color: var(--line); }
+.tb-grp > .tb:active:not(:disabled) { background: rgba(91,124,250,.18); }
+.tb-grp > select {
+  width: auto; border: 0; border-radius: 0; background: transparent;
+  padding: 5px 4px 5px 9px; font-size: 12.5px; color: var(--ink-2); cursor: pointer;
+}
+.tb-grp > select:hover { color: var(--ink); }
+.tb-grp > select:focus { border-color: transparent; outline: none; }
+/* 导入是本排唯一的「写」动作，给主色实底，别混在灰按钮堆里。 */
+button.tb-accent {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 11px; font-size: 12.5px; font-weight: 550; border-radius: 8px;
+  background: var(--accent); border: 1px solid var(--accent); color: var(--accent-ink);
+}
+button.tb-accent:hover:not(:disabled) { filter: brightness(1.08); border-color: var(--accent); }
+button.tb-accent svg { width: 14px; height: 14px; }
+
 /* 图标按钮：flex 居中。默认 inline-block 时 SVG 坐在文字基线上，行盒的下沉空间全落在图标下方（实测上 8 / 下 14.7）。 */
 button.icon { padding: 7px 9px; display: inline-flex; align-items: center; justify-content: center; }
-input, select {
+input, select, textarea {
   font: inherit; color: var(--ink); background: var(--surface-2);
   border: 1px solid var(--line); border-radius: 7px; padding: 7px 11px; width: 100%;
 }
-input:focus, select:focus { outline: none; border-color: var(--accent); }
+input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+textarea { resize: vertical; line-height: 1.55; }
 input.invalid { border-color: var(--bad); background: var(--bad-soft); }
 input.invalid:focus { border-color: var(--bad); }
 /* 单选/复选不套输入框外壳：上面的 input 规则给的是 100% 宽 + 7px 内边距，
@@ -176,6 +209,12 @@ label.fld { display: block; margin-bottom: 14px; }
 label.fld > .lb { display: block; font-size: 12.5px; color: var(--ink-2); margin-bottom: 5px; }
 label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); margin-top: 4px; }
 .inline { display: flex; align-items: center; gap: 9px; }
+/* 提示词正文的标题行：标签 + 字数 + 「填入内置默认」。textarea 不是 label 的子元素，
+   label.fld 那套子选择器够不着，这里单列一套。 */
+.fld .phd { display: flex; align-items: center; gap: 10px; margin-bottom: 5px; }
+.fld .phd .lb { font-size: 12.5px; color: var(--ink-2); }
+.fld .phd .cnt { margin-left: auto; font-size: 11.5px; color: var(--ink-3); font-family: var(--mono); }
+.fld .phd button { padding: 3px 9px; font-size: 12px; }
 
 /* ── 统计条（观测区）──────────────────────────────────────────────── */
 /* 列数按格数自适应而不是写死：本仓 KPI 可见 6~7 格，国际额度的美元格还会动态出现第 8 格，
@@ -205,6 +244,9 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
 /* 面板块头部的下拉/输入按内容取宽：全局 input/select 是 width:100%（配置表单要整行），
    在 header 里会把标题挤成两行、把"近 3 天"这类短选项拉成一整条。 */
 .box > header select, .box > header input { width: auto; }
+/* 账号池头部最挤：标题 + 基址说明 + 工具栏 + 搜索框同排，窄屏时让整排换行，
+   别把工具栏里的分组按钮压成一堆叠字。 */
+#view-accounts .box > header { flex-wrap: wrap; row-gap: 8px; }
 .box > header h3 { white-space: nowrap; }
 .box .pad { padding: 17px; }
 
@@ -311,7 +353,10 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
 /* ── 配置表单 ─────────────────────────────────────────────────────── */
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 20px; }
 .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 0 16px; }
+.grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0 16px; }
 @media (max-width: 860px) { .grid2, .grid3 { grid-template-columns: 1fr; } }
+@media (max-width: 1100px) { .grid4 { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 640px) { .grid4 { grid-template-columns: 1fr; } }
 fieldset { border: none; margin-bottom: 6px; }
 legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom: 10px; }
 .hr { height: 1px; background: var(--line-soft); margin: 4px 0 16px; }
@@ -323,7 +368,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
   position: sticky; bottom: 0;
 }
 .savebar .grow { flex: 1; }
-.restart-note { color: var(--warn); font-size: 12.5px; }
+.save-note { color: var(--ink-3); font-size: 12.5px; }
 
 /* ── 弹层 ─────────────────────────────────────────────────────────── */
 .veil { position: fixed; inset: 0; background: rgba(6,8,13,.62); backdrop-filter: blur(2px); display: none; z-index: 60; }
@@ -355,8 +400,55 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
 .urlrow button { flex: none; }
 .dlg details > summary { cursor: pointer; font-size: 12px; color: var(--ink-3); }
 .dlg details .hint { font-size: 12px; color: var(--ink-3); margin-top: 6px; }
-/* 标题与 tab 同一行：两条登录路径是弹窗的主结构，不该排在标题下面另起一段 */
+/* 标题行：标题靠左，右上角一个关闭钮，不再让 tab 挤在标题后面。 */
+#addVeil .dlg { width: 660px; }
 #addVeil .dlg header { display: flex; align-items: center; gap: 12px; }
+#addVeil .dlg header h3 { flex: 1; }
+.dlg header .x {
+  flex: none; width: 26px; height: 26px; padding: 0; display: inline-flex;
+  align-items: center; justify-content: center; color: var(--ink-3); border-radius: 7px;
+}
+.dlg header .x:hover { color: var(--ink); background: var(--surface-2); border-color: var(--line); }
+/* tab 独立成一行，下面一条细分隔线，比塞进标题行清爽。 */
+.dlg .tabbar {
+  display: flex; gap: 4px; padding: 12px 20px 0;
+  border-bottom: 1px solid var(--line-soft); margin-bottom: 16px;
+}
+.dlg .tabbar .tab {
+  padding: 7px 14px 8px; margin-bottom: -1px;
+  background: transparent; color: var(--ink-3);
+  font: 550 12.5px var(--sans); border-radius: 8px 8px 0 0;
+  /* 全局 button 规则带 border:1px solid var(--line)，不重置的话每个 tab 都变成一个描边方块。 */
+  border: 1px solid transparent; border-bottom: 0;
+}
+.dlg .tabbar .tab:hover:not(.on) { color: var(--ink); background: var(--surface-2); }
+.dlg .tabbar .tab.on {
+  color: var(--accent); background: var(--surface); font-weight: 600;
+  border-color: var(--line); border-bottom-color: var(--surface);
+}
+/* 三个 tab 一次只露一个，「相邻面板分隔线」在弹窗里只会变成一条多余横线，砍掉。 */
+#addVeil .tab-panel { border-top: 0; margin: 0; padding: 0; }
+/* 可选字段两列排布，减少纵向拉扯。 */
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.grid2 .fld { margin: 0; }
+/* Token 是主输入：等宽、留够高度，看着像「一段凭证」而不是普通文本框。 */
+#addToken { font: 12.5px var(--mono); line-height: 1.6; resize: vertical; min-height: 92px; }
+#addTabToken .fld:first-child { margin-bottom: 14px; }
+.lb .req { color: var(--bad); font-weight: 700; }
+/* 高级选项收进折叠区，常用项留在面上。 */
+.adv > summary {
+  cursor: pointer; font-size: 12.5px; color: var(--ink-3); margin: 4px 0 10px;
+  list-style: none; user-select: none;
+}
+.adv > summary::-webkit-details-marker { display: none; }
+.adv > summary::before { content: "▸ "; color: var(--ink-3); }
+.adv[open] > summary { color: var(--ink); margin-bottom: 12px; }
+.adv[open] > summary::before { content: "▾ "; }
+.adv-body { display: grid; gap: 12px; }
+/* 页脚一行：左侧提示，右侧动作。 */
+#addVeil .dlg footer { align-items: center; }
+#addVeil .dlg footer .hint { color: var(--ink-3); font-size: 12px; }
+#addToken ~ .hint b { color: var(--ink-2); }
 .state { font-size: 13px; color: var(--ink-2); display: flex; align-items: center; gap: 8px; }
 .state.ok { color: var(--ok); } .state.err { color: var(--bad); }
 .dots::after { content: "…"; animation: blink 1.2s steps(4) infinite; }
@@ -616,6 +708,135 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
 .uschart-body .bar-c { fill: var(--ok); }
 .cred .n .tot { color: var(--ink-3); font-size: 11px; }
 
+/* ── 账号池：多选 / 分页 / 凭证导入导出 ─────────────────────────── */
+.accq { width: 150px; }
+.acc .c-sel { width: 1px; min-width: 30px; padding-right: 0; }
+.acc .c-sel input { width: auto; padding: 0; margin: 0; }
+.selbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 8px 14px; background: var(--surface-2); border-bottom: 1px solid var(--line-soft);
+}
+.selbar[hidden] { display: none; }
+.selbar .cnt { font: 550 12.5px var(--sans); color: var(--ink-2); margin-right: 4px; }
+/* 多选条按钮跟着工具栏一起压薄：这里一格挤十几个动作，背景透明 + 小圆角最不吵。 */
+.selbar button { padding: 3.5px 9px; font-size: 12.5px; border-radius: 6px; background: transparent; }
+.selbar button:hover:not(:disabled) { background: rgba(91,124,250,.12); }
+.pager { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line-soft); flex-wrap: wrap; }
+.pager .grow { flex: 1; }
+.pager .info { font: 500 12.5px var(--mono); color: var(--ink-2); }
+.pager .tot { color: var(--ink-3); font-size: 12.5px; }
+.pager select { width: auto; }
+.imp-drop { display: flex; flex-direction: column; gap: 8px; }
+.imp-drop textarea { font: 12px var(--mono); min-height: 92px; resize: vertical; }
+/* 拖放区：原生 <input type=file> 在深色面板里是个灰白系统按钮，丑得没法看，藏掉它。 */
+.imp-drop input[type=file] { display: none; }
+.imp-zone {
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  padding: 20px 16px; text-align: center; cursor: pointer;
+  /* 原来写死 rgba(255,255,255,.16)：浅色主题下白线画在白底上等于没有框。改成跟随主题的虚线。 */
+  border: 1px dashed color-mix(in srgb, var(--ink-3) 45%, transparent); border-radius: 12px;
+  background: var(--surface-2);
+  transition: border-color .15s ease, background .15s ease;
+}
+.imp-zone:hover, .imp-zone:focus-visible { border-color: var(--accent); background: rgba(91,124,250,.07); outline: none; }
+.imp-zone.over { border-color: var(--accent); background: rgba(91,124,250,.13); }
+.imp-zone svg { width: 24px; height: 24px; color: var(--ink-3); }
+.imp-zone-t { font-size: 13px; color: var(--ink-2); }
+.imp-zone-t b { color: var(--ink); font-weight: 600; }
+.imp-pick { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.imp-zone.over svg, .imp-zone:hover svg { color: var(--accent); }
+.imp-sum { margin-top: 12px; font-size: 12.5px; color: var(--ink-2); line-height: 1.7; }
+.imp-sum .hint { color: var(--ink-3); }
+.imp-sum .imp-err, .imp-err { color: var(--bad); }
+.imp-warn { color: var(--warn); }
+.pbar { height: 6px; border-radius: 999px; background: var(--surface-2); overflow: hidden; margin: 12px 0 0; }
+.pbar[hidden] { display: none; }
+.pbar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .25s ease; }
+.dlg table.acc.imp { margin-top: 12px; min-width: 0; font-size: 12.5px; }
+.dlg table.acc.imp th, .dlg table.acc.imp td { padding: 7px 8px; }
+.imp-src { color: var(--ink-3); font: 11.5px var(--mono); }
+
+  /* ── 模型列表：按通道分列（一个通道一列）──────────────────────────
+     上游按 function 分组（solo_work_lite=Work / solo_coder=Coder），直接把分组变成列。
+     auto-fit + minmax：宽屏并排、窄屏折成一列，不用写断点。 */
+  /* 整页不滚，只在各自的列里滚：模型一多（55 条 × 三行）整页滚动会把表头、
+     筛选栏一起滚走，滑到第三屏就不知道自己在看哪个通道了。
+     高度用 dvh 而不是 vh：移动端地址栏收起时 vh 算出来的高度会矮一截。 */
+  #view-models { height: calc(100dvh - 96px); display: flex; flex-direction: column;
+    padding-bottom: 22px; }
+  #view-models > .box { flex: 1; min-height: 0; display: flex; flex-direction: column;
+    margin-bottom: 0; }
+  #view-models .md-cols { flex: 1; min-height: 0; }
+  /* 列自己也要是 flex 纵向容器：.md-col 默认是 block，光给 body 加 overflow 没用——
+     body 的 flex:0 1 auto 在 block 父级下就是内容高度（实测 3424px），永远滚不起来。
+     同时 .md-cols 在这里必须 align-items:start→stretch，否则 grid 行高取内容高度。 */
+  #view-models .md-cols { align-items: stretch; }
+  #view-models .md-col { display: flex; flex-direction: column; min-height: 0; }
+  #view-models .md-col-head { flex: none; }
+  #view-models .md-col-body { flex: 1; min-height: 0; overflow-y: auto;
+    overscroll-behavior: contain; }
+  .md-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+    gap: 14px; padding: 17px; align-items: start; }
+  .md-col { border: 1px solid var(--line-soft); border-radius: 10px;
+    background: var(--surface-2); overflow: hidden; }
+  .md-col-head { display: flex; align-items: baseline; gap: 8px; padding: 9px 12px;
+    border-bottom: 1px solid var(--line-soft); }
+  .md-col-title { font-size: 13px; font-weight: 600; }
+  .md-col-hint { font-family: var(--mono); font-size: 10.5px; color: var(--ink-3); }
+  .md-col-head .grow { flex: 1; }
+  .md-col-count { font: 12px var(--mono); color: var(--ink-3); font-variant-numeric: tabular-nums; }
+  .md-col-body { display: flex; flex-direction: column; gap: 6px; padding: 8px; }
+  .md-item { border: 1px solid var(--line-soft); border-radius: 9px;
+    background: var(--surface); padding: 7px 10px; cursor: pointer; }
+  .md-item:hover { border-color: var(--line); background: var(--surface-2); }
+  .md-item:active { transform: translateY(.5px); }
+  /* 复制提示只在悬停时出现：常驻会把「倍率」挤走，而倍率是选模型时真正要看的数。 */
+  .md-item .md-copy { opacity: 0; color: var(--ink-3); font-size: 10.5px; white-space: nowrap; }
+  .md-item:hover .md-copy { opacity: 1; }
+  .md-item-head { display: flex; align-items: baseline; gap: 8px; }
+  .md-item-id { flex: 1; min-width: 0; font: 600 12.5px var(--mono); overflow-wrap: anywhere; }
+  .md-rate { font: 600 12px var(--mono); font-variant-numeric: tabular-nums;
+    color: var(--ink-2); white-space: nowrap; }
+  .md-rate.mute { color: var(--ink-3); font-weight: 400; }
+  .md-item-name { margin-top: 2px; color: var(--ink-3); font-size: 11.5px; }
+  .md-item-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px;
+    margin-top: 6px; color: var(--ink-3); font-size: 11.5px; }
+  .md-item-meta .md-sep { opacity: .45; }
+  /* 胶囊现在跟在 meta 行里（见 mdRowHtml），.md-caps 只留给空值兜底。 */
+  .md-caps { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+  .md-item-meta .tag { margin: 1px 0; }
+  .md-cols > .empty, .md-col-body > .empty { padding: 26px 12px; font-size: 12px; }
+
+  /* ── 模型测速 ─────────────────────────────────────────────────── */
+  .sp-modes { display: flex; flex-wrap: wrap; gap: 6px 16px; padding: 4px 0; }
+  /* 模型选择器：输入框 + 浮层列表。自己写而不用 <datalist>：datalist 在
+     Chrome 里不能搜、不能显示倍率、点选后还会把输入框填成完整文本，做不到「选一个加一个」。 */
+  .pick { position: relative; }
+  .pick-list { position: absolute; z-index: 30; left: 0; right: 0; top: calc(100% + 4px);
+    max-height: 270px; overflow-y: auto; background: var(--surface); border: 1px solid var(--line);
+    border-radius: 9px; box-shadow: var(--shadow); padding: 4px; }
+  .pick-item { display: flex; align-items: baseline; gap: 8px; padding: 6px 8px;
+    border-radius: 6px; cursor: pointer; }
+  .pick-item.on, .pick-item:hover { background: var(--accent-soft); }
+  .pick-item .id { flex: 1; min-width: 0; font: 12.5px var(--mono); overflow-wrap: anywhere; }
+  .pick-item .meta { color: var(--ink-3); font-size: 11px; white-space: nowrap; }
+  .pick-empty { padding: 9px 10px; color: var(--ink-3); font-size: 12px; }
+  .ck { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
+  .ck input { margin: 0; }
+  .fld .lb { display: block; font-size: 12.5px; color: var(--ink-2); margin-bottom: 5px; }
+  .fld .hint { display: block; font-size: 11.5px; color: var(--ink-3); margin-top: 4px; }
+  .grid3 .fld, .grid4 .fld { margin: 0; }
+  .sp-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 9px;
+    margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
+  .sp-actions .grow { flex: 1; }
+  #spWrap { border-top: 1px solid var(--line-soft); }
+  .acc.sp td.det { color: var(--ink-3); font-size: 11.5px; overflow-wrap: anywhere; }
+  .acc.sp td.det .mx { display: block; margin-bottom: 4px; font-weight: 600; }
+  .acc.sp td.det .mx.ok { color: var(--ok); }
+  .acc.sp td.det .mx.no { color: var(--warn); }
+  .acc.sp td.det .mx.unk { color: var(--ink-2); }
+  .acc.sp td.det .rsn { margin-top: 4px; padding-left: 8px; border-left: 2px solid var(--line);
+    color: var(--ink-3); font-size: 11px; white-space: pre-wrap; }
 </style>
 </head>
 <body>
@@ -631,7 +852,10 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         账号池</a></li>
       <li><a href="#models" data-view="models">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.8 14 5v6L8 14.2 2 11V5z"/><path d="M2 5l6 3.2L14 5M8 8.2v6"/></svg>
-        模型</a></li>
+        模型列表</a></li>
+      <li><a href="#speed" data-view="speed">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M9.2 1.6 4.2 9h3.3l-.7 5.4L11.8 7H8.5z"/></svg>
+        模型测速</a></li>
       <li><a href="#usage" data-view="usage">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 13.5v-11M2.5 13.5h11"/><path d="M5.5 11V7.2M8.5 11V4.6M11.5 11V8.8"/></svg>
         用量</a></li>
@@ -670,8 +894,11 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       <button class="icon ghost" id="btnLogout" title="登出（清空本机密钥）" aria-label="登出">
         <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M6.5 2.5h-3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h3M10 5l3 3-3 3M13 8H6"/></svg>
       </button>
-      <button class="icon primary" id="btnAdd" title="添加账号" aria-label="添加账号">
-        <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 3.5v9M3.5 8h9"/></svg>
+      <!-- 添加账号：凭证直加 / 浏览器授权 / 导入凭证都在弹窗里，一个按钮进。
+           导出走账号池工具栏的「导出」按钮，不再在顶部挂二级菜单。 -->
+      <button class="tb-accent" id="btnAdd" title="添加账号">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M8 3.5v9M3.5 8h9"/></svg>
+        添加账号
       </button>
     </div>
 
@@ -687,7 +914,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
              单列一张卡，不把美元并进「积分合计」——两种单位不可换算。无美元账号时整卡隐藏。 -->
         <div class="stat" id="sCreditsUsdBox" hidden><div class="v frac" id="sCreditsUsd">-</div><div class="k">国际额度（美元）</div></div>
         <div class="stat warn"><div class="v" id="sCheckin">-</div><div class="k">签到冷却</div></div>
-        <!-- 排程现状：下次签到/保活几点（时点在服务端配置里，改排程要重启）。 -->
+        <!-- 排程现状：下次签到/保活几点（时点在服务端配置里，改排程即时生效）。 -->
         <div class="stat" title="排程现状（面板只读）"><div class="v" id="sSchedule">-</div><div class="k">下次签到</div></div>
       </div>
       <!-- 积分到期提醒：数据全来自 /overview 的账号额度快照（credits + expire），
@@ -717,30 +944,84 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <span class="grow"></span>
           <span class="note" id="agHostNote" title="当前生效的 agent 基址与来源（自动发现 > 显式配置 > 内置常量）"></span>
           <span class="note" id="accNote"></span>
-          <button class="xs" id="btnCheckinAll">全部签到</button>
-          <button class="xs" id="btnCheckinState" title="只读查询各账号今天签了没（不领取、不吃额度）">签到状态</button>
-          <button class="xs" id="btnBalanceAll">全部刷新积分</button>
-          <button class="xs" id="btnKeepalive" title="立刻对全账号刷新 token（不花积分）">全部保活</button>
-          <button class="xs" id="btnImport" title="粘贴「登录回调链接」或「凭证 JSON」导入账号（与「添加账号」同一条换票/落盘管线）">导入凭证</button>
-          <button class="xs" id="btnRotateDeviceAll" title="给每个号换一套签到/积分用的设备指纹（9074 风控标记时用；服务端按设备记账，换号即重新计数）">全部换指纹</button>
+          <div class="tbar" role="group" aria-label="账号池操作">
+            <div class="tb-grp">
+              <button class="tb" id="btnCheckinAll" title="对所有可签到账号领取今日签到积分">全部签到</button>
+              <button class="tb" id="btnCheckinState" title="只读查询各账号今天签了没（不领取、不吃额度）">签到状态</button>
+            </div>
+            <div class="tb-grp">
+              <button class="tb" id="btnBalanceAll" title="重新拉一遍每个号的剩余积分与到期时间">刷新积分</button>
+              <button class="tb" id="btnKeepalive" title="立刻对全账号刷新 token（不花积分）">保活</button>
+              <button class="tb" id="btnRotateDeviceAll" title="给每个号换一套签到/积分用的设备指纹（9074 风控标记时用；服务端按设备记账，换号即重新计数）">换指纹</button>
+            </div>
+            <div class="tb-grp">
+              <button class="tb" id="btnPickDisabled" title="勾选当前筛选范围内的所有已禁用账号，之后可一键启用或移除">勾选禁用</button>
+            </div>
+            <div class="tb-grp">
+              <select id="expFmt" title="导出格式（四种都能再次导入）" aria-label="导出格式">
+                <option value="pool">导出 pool</option>
+                <option value="trae">导出 trae</option>
+                <option value="simple">导出 simple</option>
+                <option value="auths">导出 auths</option>
+              </select>
+              <button class="tb" id="btnExport" title="导出凭证：有选中导出选中，没选中导出全部">导出</button>
+            </div>
+            <button class="tb-accent" id="btnImport" title="批量导入凭证：四种备份格式，可多选文件，选完自动解析预览">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M4 17.5V19a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>导入凭证</span>
+            </button>
+          </div>
+          <input id="accQ" class="accq" type="search" placeholder="搜索昵称 / uid" aria-label="搜索账号">
         </header>
+        <!-- 多选操作条：只在有选中时出现；批量动作走 POST accounts/batch 一次提交。 -->
+        <div class="selbar" id="selBar" hidden>
+          <span class="cnt" id="selCount">已选 0 个</span>
+          <button class="xs" data-b="checkin">签到</button>
+          <button class="xs" data-b="balance">刷新额度</button>
+          <button class="xs" data-b="refresh">刷 token</button>
+          <button class="xs" data-b="rotate-device">换指纹</button>
+          <button class="xs" data-b="pause">暂停选号</button>
+          <button class="xs" data-b="unpause">恢复选号</button>
+          <button class="xs" data-b="clear-cooldown">解除冷却</button>
+          <button class="xs" data-b="disable">禁用</button>
+          <button class="xs" data-b="enable">启用</button>
+          <button class="xs" data-b="export">导出选中</button>
+          <button class="xs danger" data-b="remove">移除</button>
+          <button class="xs ghost" data-b="clear">清空选择</button>
+        </div>
         <div class="tbl-wrap">
         <table class="acc">
           <thead><tr>
+            <th class="c-sel"><input type="checkbox" id="accSelAll" title="全选本页" aria-label="全选本页"></th>
             <th class="mark" aria-hidden="true"></th>
             <th>账号</th><th>状态</th><th>额度</th><th>到期</th><th>Token</th><th>错误</th><th>成功 / 失败</th><th>在途</th><th>用量</th><th>最近成功</th><th class="c-acts"></th>
           </tr></thead>
           <tbody id="accBody"></tbody>
         </table>
         </div>
+        <div class="pager" id="accPager">
+          <button class="xs" id="pgFirst" title="第一页">«</button>
+          <button class="xs" id="pgPrev" title="上一页">上一页</button>
+          <span class="info" id="pgInfo">1 / 1</span>
+          <button class="xs" id="pgNext" title="下一页">下一页</button>
+          <button class="xs" id="pgLast" title="最后一页">»</button>
+          <span class="grow"></span>
+          <span class="tot" id="pgTotal"></span>
+          <select id="pgSize" title="每页条数" aria-label="每页条数">
+            <option value="20">20 / 页</option>
+            <option value="50">50 / 页</option>
+            <option value="100">100 / 页</option>
+            <option value="500">500 / 页</option>
+          </select>
+        </div>
       </div>
     </section>
 
-    <!-- 模型 -->
+    <!-- 模型列表：一个通道一列 -->
     <section class="view" id="view-models" hidden>
       <div class="box">
         <header>
-          <h3>模型能力</h3>
+          <h3>模型列表</h3>
           <span class="grow"></span>
           <span class="note" id="mdNote">实时查询上游</span>
           <button class="xs" id="btnModels">重新获取</button>
@@ -752,11 +1033,6 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <option value="cn">国内版 CN</option>
             <option value="intl">国际版 Intl</option>
           </select>
-          <select id="mdFn" aria-label="按通道筛选">
-            <option value="">全部通道</option>
-            <option value="solo_work_lite">Work</option>
-            <option value="solo_coder">Coder</option>
-          </select>
           <select id="mdSort" aria-label="排序方式">
             <option value="default">上游默认顺序</option>
             <option value="context">上下文长度 大 → 小</option>
@@ -767,13 +1043,78 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <span class="note" id="mdCount"></span>
           <button class="xs ghost" id="mdReset" title="清空全部筛选条件">重置</button>
         </div>
-        <div class="tbl-wrap">
-        <table class="acc md">
-          <thead><tr><th class="mark" aria-hidden="true"></th><th>模型</th><th>思考</th><th>通道</th>
-              <th class="num" title="上游基准积分倍率（consumption_rate.data.rate，客户端选择器展示的就是它）">倍率</th>
-              <th class="num">上下文长度</th><th class="num">最大输出</th></tr></thead>
-          <tbody id="mdBody"></tbody>
-        </table>
+        <!-- 通道即列：上游按 function 分组（solo_work_lite=Work / solo_coder=Coder），
+             一个通道一列，列头带计数。同一模型若两条线都可用，两列各出现一次——
+             这比在行尾挂一个「通道」标签更能说明「这条线现在有哪些模型」。 -->
+        <div class="md-cols" id="mdCols"></div>
+      </div>
+    </section>
+
+    <!-- 模型测速 -->
+    <section class="view" id="view-speed" hidden>
+      <div class="box">
+        <header>
+          <h3>模型连通性测试</h3>
+          <span class="grow"></span>
+          <span class="note" id="spSummary">未运行</span>
+        </header>
+        <div class="pad">
+          <div class="fld">
+            <span class="lb">要测的模型</span>
+            <div class="pick">
+              <input id="spPick" type="search" placeholder="搜索模型 ID / 展示名，回车或点选加入" autocomplete="off" aria-label="搜索模型加入测试列表">
+              <div class="pick-list" id="spPickList" hidden></div>
+            </div>
+            <textarea id="spModels" rows="3" placeholder="cn:Doubao-Seed-2.1-Turbo, cn:deepseek-v4.1-flash&#10;每行一个，也可用逗号分隔"></textarea>
+            <span class="hint">可写带地区前缀的全名（<code>cn:glm-5.4</code>；国际版账号用 <code>intl:</code>），
+              也可只写裸名，按网关兜底规则解析。</span>
+          </div>
+          <div class="grid4">
+            <div class="fld">
+              <span class="lb">测试类型</span>
+              <span class="sp-modes">
+                <label class="ck"><input type="checkbox" id="spModeText" checked><span>文本回复</span></label>
+                <label class="ck"><input type="checkbox" id="spModeTool"><span>工具调用</span></label>
+              </span>
+              <span class="hint">两个都勾，则每个模型各测两遍（模型 × 类型）。</span>
+            </div>
+            <div class="fld">
+              <span class="lb">单项超时（秒）</span>
+              <input id="spTimeout" type="number" min="10" max="600" step="10" value="120">
+              <span class="hint">到点未完成记超时失败，不会拖住后面的模型。</span>
+            </div>
+            <div class="fld">
+              <span class="lb">思考强度</span>
+              <select id="spEffort">
+                <option value="">不指定（上游默认）</option>
+                <option value="minimal">minimal</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+              </select>
+              <span class="hint">同一句话 high 比 low 慢好几倍，对比不同模型时务必固定。</span>
+            </div>
+            <div class="fld">
+              <span class="lb">Max 上下文</span>
+              <label class="ck"><input type="checkbox" id="spMax"><span>按 Max 档请求（max_context）</span></label>
+              <span class="hint">倍率更高，用来确认 Max 档是否真的可用。</span>
+            </div>
+          </div>
+          <div class="sp-actions">
+            <button id="spRun">开始测试</button>
+            <button class="ghost" id="spFillModels">填入列表中的模型</button>
+            <span class="grow"></span>
+            <span class="note" id="spProgress"></span>
+          </div>
+        </div>
+        <div class="tbl-wrap" id="spWrap" hidden>
+          <table class="acc sp">
+            <thead><tr><th>模型</th><th>类型</th><th>结果</th>
+              <th class="num" title="从发出请求到第一个正文/首个工具调用到达">首字</th>
+              <th class="num" title="整段响应读完的总耗时">总耗时</th>
+              <th title="正文/工具名/错误；设了思考强度时下面还跟一行思考内容">详情</th></tr></thead>
+            <tbody id="spBody"></tbody>
+          </table>
         </div>
       </div>
     </section>
@@ -787,13 +1128,13 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <div class="grid3">
               <label class="fld"><span class="lb">监听地址</span>
                 <input name="listen" placeholder=":7864">
-                <span class="hint">改动需重启进程</span></label>
+                <span class="hint">保存后立即换监听端口，旧端口自动释放</span></label>
               <label class="fld"><span class="lb">凭证目录</span>
                 <input name="auth_dir" placeholder="./auths">
-                <span class="hint">改动需重启进程</span></label>
+                <span class="hint">保存后立即切换，新加入的号直接落到新目录</span></label>
               <label class="fld"><span class="lb">状态文件</span>
                 <input name="state_file" placeholder="./data/state.json">
-                <span class="hint">改动需重启进程</span></label>
+                <span class="hint">保存后立即切到新文件，当前账号与积分一并搬过去</span></label>
             </div>
             <label class="fld"><span class="lb">API 密钥（config.json 的 api_key）</span>
               <input name="api_key" placeholder="留空 = 不鉴权（仅本机可访问）" autocomplete="off">
@@ -802,7 +1143,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         </div>
 
         <div class="box">
-          <header><h3>排程</h3><span class="grow"></span><span class="note">整段改动需重启进程</span></header>
+          <header><h3>排程</h3><span class="grow"></span><span class="note">时点与开关保存后立即生效，不用重启</span></header>
           <div class="pad">
             <div class="grid2">
               <label class="fld"><span class="lb">签到时点（小时，逗号分隔）</span>
@@ -895,7 +1236,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
                 <input name="session_sticky_ttl" placeholder="30m"></label>
               <label class="fld"><span class="lb">GC 周期</span>
                 <input name="session_sticky_gc_interval" placeholder="5m">
-                <span class="hint">改动需重启进程</span></label>
+                <span class="hint">保存后立即重建 GC 定时器，不用重启</span></label>
             </div>
           </div>
         </div>
@@ -910,10 +1251,16 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
                   <option value="custom">custom（替换客户端 system）</option>
                   <option value="append">append（在开头 system 块后追加）</option>
                 </select>
-                <span class="hint">立即生效</span></label>
-              <label class="fld"><span class="lb">提示词文件</span>
-                <input name="prompt_file" placeholder="（留空用内置默认）">
-                <span class="hint">custom/append 下路径不可读会直接报错</span></label>
+                <span class="hint">立即生效；passthrough 下正文不参与出站</span></label>
+            </div>
+            <div class="fld">
+              <div class="phd">
+                <span class="lb">提示词正文</span>
+                <span class="cnt" id="promptCount">留空 = 内置默认</span>
+                <button type="button" id="promptDefault">填入内置默认</button>
+              </div>
+              <textarea name="prompt_text" rows="10" spellcheck="false" placeholder="留空 = 使用内置默认提示词"></textarea>
+              <span class="hint">正文直接存在配置里（prompt.text），不用在服务器上放文件；保存后下一次请求生效</span>
             </div>
           </div>
         </div>
@@ -944,15 +1291,18 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <div class="grid3">
               <label class="fld"><span class="lb">域名自动跟进</span>
                 <select name="host_discovery"><option value="true">开（按 TNC 下发跟进基址）</option><option value="false">关（只用下面钉死的/内置基址）</option></select>
-                <span class="hint">改了需重启；关掉后上游换域名要手改基址</span></label>
+                <span class="hint">保存后立即启停自动跟进，不用重启；关掉后上游换域名要手改基址</span></label>
               <label class="fld"><span class="lb">跟进周期（小时）</span>
                 <input name="host_discovery_hours" type="number" min="1" placeholder="6">
-                <span class="hint">改了需重启</span></label>
+                <span class="hint">保存后立即换周期，不用重启</span></label>
               <label class="fld"><span class="lb">Max 出站给哪个面</span>
                 <input name="max_function" placeholder="chat_v3">
                 <span class="hint">开 Max 上下文时出站 function；留空按 chat_v3</span></label>
             </div>
             <div class="grid3">
+              <label class="fld"><span class="lb">换票 ClientID</span>
+                <input name="client_id" placeholder="ono9krqynydwx5" spellcheck="false">
+                <span class="hint">默认 ono9krqynydwx5（TRAE.stable）；只有拿到别档签发的票才改，改错 = 全部换票 10101</span></label>
               <label class="fld"><span class="lb">国服基址钉死</span>
                 <input name="agent_host" placeholder="https://api5-normal.mchost.guru">
                 <span class="hint">留空 = 自动发现；填了就优先用它</span></label>
@@ -971,13 +1321,13 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
               <input type="checkbox" name="request_client_info"></div>
             <div class="hint">开启后，「运行日志」页的请求记录会显示每次调用来自哪个 IP、用什么客户端；
               关闭则归档与面板都不再出现来源信息。改动即时生效，无需重启。</div>
-            <div class="hint" style="margin-top:8px">归档开关、保留天数与容量上限（<code>logging.request_archive_*</code>）需手工编辑配置文件。</div>
+            <div class="hint" style="margin-top:8px">归档开关、目录、保留天数与容量上限（<code>logging.request_archive_*</code>）同样即时生效，保存即重建归档，不用重启。</div>
           </div>
         </div>
 
         <div class="savebar">
           <span class="grow"></span>
-          <span class="restart-note" id="cfgNote"></span>
+          <span class="save-note" id="cfgNote"></span>
           <button type="button" id="btnCfgReload">放弃修改</button>
           <button type="submit" class="primary" id="btnCfgSave">保存配置</button>
         </div>
@@ -1138,24 +1488,57 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
   </div>
 </div>
 
-<!-- 添加账号：两条路径（浏览器回跳 / refreshToken 直登）分 tab。原先两套输入挤在一屏，
-     用户不知道该填哪个，底部还并排两个「加入」抢主次。 -->
+<!-- 添加账号：主路径是「凭证直加」（粘 Token 直接落盘，与参考项目 add_account 同一口径，
+     不换票——测试账号里那批 refreshToken 早已失效，换票必然 20101）；浏览器授权只作第二条输入
+     通道。一块屏一个主按钮：#btnAddFinish 按 tab 切换语义。 -->
 <div class="veil" id="addVeil">
   <div class="dlg">
     <header>
       <h3>添加账号</h3>
-      <div class="tabs" id="addTabs">
-        <button class="tab on" data-tab="browser">浏览器登录</button>
-        <button class="tab" data-tab="token">refreshToken</button>
-      </div>
+      <button class="x" id="btnAddX" title="关闭" aria-label="关闭">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="m4 4 8 8M12 4l-8 8"/></svg>
+      </button>
     </header>
+    <div class="tabbar" id="addTabs">
+      <button class="tab on" data-tab="token">凭证直加</button>
+      <button class="tab" data-tab="browser">浏览器授权</button>
+      <button class="tab" data-tab="import">导入凭证</button>
+    </div>
     <div class="body">
       <div class="realm-row">
         <span class="lb" style="font-size:12.5px;color:var(--ink-2)">地区</span>
         <label class="realm-opt"><input type="radio" name="addRealm" value="cn" checked>国内版</label>
         <label class="realm-opt"><input type="radio" name="addRealm" value="intl">国际版</label>
       </div>
-      <div id="addTabBrowser" class="tab-panel">
+      <div id="addTabToken" class="tab-panel">
+        <label class="fld"><span class="lb">Token（cloudIdeJwt）<span class="req">*</span></span>
+          <textarea id="addToken" rows="5" spellcheck="false" autocomplete="off"
+            placeholder="粘贴 eyJ 开头的那一长串 Token"></textarea>
+          <span class="hint">按这枚 Token 直接落盘进池，<b>不拿 refreshToken 换票</b>。签到、积分、额度刷新只用它；过期了就得换新的。</span>
+        </label>
+        <div class="grid2">
+          <label class="fld"><span class="lb">User ID（可选）</span>
+            <input id="addUserId" spellcheck="false" autocomplete="off" placeholder="Token 里解不出账号 id 时才要填">
+          </label>
+          <label class="fld"><span class="lb">备注（可选）</span>
+            <input id="addLabel" spellcheck="false" autocomplete="off" placeholder="方便自己认人的名字">
+          </label>
+        </div>
+        <details class="adv">
+          <summary>高级选项（可选）</summary>
+          <div class="adv-body">
+            <label class="fld"><span class="lb">refreshToken</span>
+              <input id="addRefreshToken" spellcheck="false" autocomplete="off" placeholder="有就一起存下来，方便日后换票">
+              <span class="hint">只作随行保存：没有它也照常加号、照常签到查积分。</span>
+            </label>
+            <label class="fld"><span class="lb">Client ID</span>
+              <input id="addClientId" spellcheck="false" autocomplete="off" value="ono9krqynydwx5">
+              <span class="hint">只记录在日志里，留空即默认值。</span>
+            </label>
+          </div>
+        </details>
+      </div>
+      <div id="addTabBrowser" class="tab-panel" hidden>
         <div id="addLoad" class="state"><span class="dots">正在获取授权链接</span></div>
         <div id="addReady" hidden>
           <div class="urlrow">
@@ -1164,27 +1547,43 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <button class="xs" id="btnOpenUrl" hidden>打开</button>
           </div>
           <label class="fld"><span class="lb">回调链接</span>
-            <input id="callback" spellcheck="false" autocomplete="off" placeholder="http://127.0.0.1:18080/authorize?refreshToken=...">
+            <input id="callback" spellcheck="false" autocomplete="off" placeholder="http://127.0.0.1:18080/authorize?userJwt=...">
             <span class="hint">登录后浏览器会跳到 127.0.0.1:18080，页面打不开是正常的——把地址栏整段贴回来。</span>
           </label>
           <details><summary>为什么不能直接用公网地址</summary>
-            <div class="hint">已实测：公网地址（含本面板域名）会被授权页直接拒掉（「登录失败 网络错误」），所以免粘贴只能走 refreshToken 直登。</div>
+            <div class="hint">已实测：公网地址（含本面板域名）会被授权页直接拒掉（「登录失败 网络错误」），所以免粘贴只能走上面的凭证直加。</div>
           </details>
         </div>
       </div>
-      <div id="addTabToken" class="tab-panel" hidden>
-        <label class="fld"><span class="lb">refreshToken</span>
-          <input id="addRefreshToken" spellcheck="false" autocomplete="off" placeholder="从别处拿到的 refreshToken">
-          <span class="hint">直接把 refreshToken 换成凭证落盘：不依赖授权页回跳，最稳的一条兜底。地区按上面的选择。</span>
-        </label>
+      <div id="addTabImport" class="tab-panel" hidden>
+        <div class="imp-drop">
+          <input id="impFiles" type="file" multiple accept=".json,.txt,application/json,text/plain" aria-label="选择凭证文件">
+          <div class="imp-zone" id="impZone" role="button" tabindex="0" aria-label="选择或拖入凭证文件">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 16v2.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V16"/>
+            </svg>
+            <div class="imp-zone-t"><b>把凭证文件拖到这里</b>，或 <span class="imp-pick">点一下选文件</span></div>
+            <div class="hint" id="impFilesInfo">支持四种凭证备份格式，可多选文件；选好就自动解析</div>
+          </div>
+          <label class="hint" for="impPaste">也可以直接粘贴凭证 JSON / 登录回调链接（与上面同一条落盘→进池管线，不换票）</label>
+          <textarea id="impPaste" placeholder='{"accounts":[{"token":"eyJ...","refreshToken":"...","userId":"..."}]}'></textarea>
+        </div>
+        <div class="imp-sum" id="impSum" hidden></div>
+        <div class="pbar" id="impProg" hidden><i id="impBar"></i></div>
+        <div class="imp-err hint" id="impErr"></div>
+        <div class="hint" id="impStat"></div>
+        <table class="acc imp" id="impTable" hidden>
+          <thead><tr><th>来源</th><th>账号</th><th>UID</th><th>地区</th><th>refresh</th><th title="原机设备密钥对：refreshToken 与签发它的设备绑定，缺密钥的号换票必被拒（20403）">设备密钥</th><th>到期</th><th>结果</th></tr></thead>
+          <tbody id="impBody"></tbody>
+        </table>
       </div>
       <div id="addErr" class="state err" hidden></div>
     </div>
     <footer>
+      <span class="hint" id="addFootHint">粘贴 Token 即可加入，无需换票</span>
       <span class="grow"></span>
-      <button id="btnAddClose">关闭</button>
-      <button id="btnAddFinish" class="primary" hidden>换票并加入</button>
-      <button id="btnRefreshLogin" class="primary" hidden>用 refreshToken 加入</button>
+      <button id="btnAddClose">取消</button>
+      <button id="btnAddFinish" class="primary">加入账号</button>
     </footer>
   </div>
 </div>

@@ -196,8 +196,8 @@ func (r *Recorder) Record(e Event) {
 		r.recent = r.recent[:recentLimit]
 	}
 	r.mu.Unlock()
-	if r.archive != nil {
-		r.archive.enqueue(e)
+	if a := r.archiveOf(); a != nil {
+		a.enqueue(e)
 	}
 }
 
@@ -221,26 +221,49 @@ func (r *Recorder) Snapshot() Snapshot {
 		s.AvgDurationMs = float64(r.durationSum) / float64(r.completed)
 	}
 	r.mu.Unlock()
-	if r.archive != nil {
-		s.Archive = r.archive.stats()
+	if a := r.archiveOf(); a != nil {
+		s.Archive = a.stats()
 	}
 	return s
 }
 
 // ReadArchive 返回最近的归档事件（按时间倒序）。limit<=0 时回落 200，最大 1000。
 func (r *Recorder) ReadArchive(limit int, filter Filter) ([]Event, error) {
-	if r == nil || r.archive == nil {
+	a := r.archiveOf()
+	if a == nil {
 		return nil, nil
 	}
-	return r.archive.read(limit, filter)
+	return a.read(limit, filter)
 }
 
 // Close 刷盘并停止后台归档。
 func (r *Recorder) Close() {
-	if r == nil || r.archive == nil {
+	a := r.archiveOf()
+	if a != nil {
+		a.close()
+	}
+}
+
+// archiveOf 取当前归档写线程（指针可能被 Apply 热改换掉，必须持锁读）。
+func (r *Recorder) archiveOf() *archiveWriter {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.archive
+}
+
+// Apply 热改归档参数（目录、开关、保留天数、上限）。面板保存配置后直接调，无需重启：
+// 先换指针再关旧写线程——新记录走新写线程，旧写线程把已入队的事件刷盘收尾。
+func (r *Recorder) Apply(cfg Config) {
+	if r == nil {
 		return
 	}
-	r.archive.close()
+	r.mu.Lock()
+	old := r.archive
+	r.archive = newArchiveWriter(cfg)
+	r.mu.Unlock()
+	if old != nil {
+		old.close()
+	}
 }
 
 func round1(v float64) float64 {

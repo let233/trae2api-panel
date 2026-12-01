@@ -20,7 +20,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -70,6 +69,10 @@ type Config struct {
 		// ClientVersion Trae 客户端版本段（出站 UA 版本段与 X-Ide-Version）；空 = 内置默认
 		// （两区各自常量，见 internal/upstream/constants.go）。
 		ClientVersion string `json:"client_version"`
+		// ClientID 换票用的 client_id（ExchangeToken 的 body 与 DeviceProof 签名都含它，
+		// refreshToken 与它严格绑定：换一个档位就 10101「不匹配」）。空 = 内置
+		// ono9krqynydwx5（TRAE.stable）。面板里可改，热生效。
+		ClientID string `json:"client_id"`
 		// DeviceBrand / OsVersion 出站 X-Device-Brand / X-OS-Version 覆盖。官方客户端这两个头
 		// 读的是真机；留空用内置兜底值（等于所有账号共用一台不存在的机器）。
 		DeviceBrand string `json:"device_brand"`
@@ -121,7 +124,12 @@ type Config struct {
 
 	Prompt struct {
 		Mode string `json:"mode"` // passthrough（默认）/ custom / append
-		File string `json:"file"` // 空 = 内置默认提示词
+		// Text 提示词正文，直接写在配置里（面板上是文本框）。留空 = 内置默认提示词。
+		// 放在配置里而不是只认文件路径：面板能改的东西不该要求用户先 ssh 上去放个文件。
+		Text string `json:"text"`
+		// File 旧版的文件路径，仅在 Text 为空时兜底读一次（读到就迁移进 Text）。
+		// 保留字段是为了老配置不静默失灵；新配置不用它。
+		File string `json:"file,omitempty"`
 	} `json:"prompt"`
 
 	// Logging 请求记录（运行日志页的「请求记录」）。
@@ -192,7 +200,7 @@ func Default() *Config {
 	c.SessionSticky.GCInterval = "5m"
 	c.Prompt.Mode = "passthrough"
 	// 请求归档保留/上限：写在这里（而不是只在 normalize 里补），否则 Default() 与
-	// ParseBody 的结果不一致，RestartFields 每次保存都误报一条「需重启」。
+	// ParseBody 的结果不一致，每次保存都白切一次归档写线程。
 	c.Logging.RequestArchiveRetentionDays = 7
 	c.Logging.RequestArchiveMaxMB = 64
 	// 记录调用来源（IP/UA）缺省开：与同族的 workbuddy2api-panel 一致（那边也是显式 true）。
@@ -322,6 +330,10 @@ func applyEnv(c *Config) {
 	}
 	if v := os.Getenv("TW2A_PROMPT_FILE"); v != "" {
 		c.Prompt.File = v
+	}
+	// 正文优先于文件（normalizePrompt 的优先级一致）；FILE 留着给老部署。
+	if v := os.Getenv("TW2A_PROMPT_TEXT"); v != "" {
+		c.Prompt.Text = v
 	}
 }
 
@@ -486,8 +498,11 @@ func (c *Config) normalize() error {
 	return c.normalizePrompt()
 }
 
-// normalizePrompt 校验 prompt.mode 并按 file 加载提示词（custom/append 用）。
-// mode 非法 → 报错（不静默回落某一分支）；custom/append 下 file 非空但不可读 → 报错。
+// normalizePrompt 校验 prompt.mode 并确定 PromptText（custom/append 用）。
+// mode 非法 → 报错（不静默回落某一分支）。
+//
+// 正文来源优先级：prompt.text > prompt.file（旧配置）> 内置默认。text 优先是因为面板
+// 直接编辑文本才是可用形态；file 兜底只是为了老配置换版本时不至于静默失去提示词。
 func (c *Config) normalizePrompt() error {
 	switch m := strings.ToLower(strings.TrimSpace(c.Prompt.Mode)); m {
 	case "", "passthrough":
@@ -500,13 +515,28 @@ func (c *Config) normalizePrompt() error {
 		return fmt.Errorf("prompt.mode: %q 不是合法值（passthrough / custom / append）", c.Prompt.Mode)
 	}
 	c.PromptText = ""
-	if c.Prompt.Mode == "custom" || c.Prompt.Mode == "append" {
-		text, err := prompt.Load(c.Prompt.Mode, c.Prompt.File)
+	if c.Prompt.Mode != "custom" && c.Prompt.Mode != "append" {
+		return nil
+	}
+	if txt := c.Prompt.Text; strings.TrimSpace(txt) != "" {
+		c.PromptText = txt
+		return nil
+	}
+	// 旧配置兜底：file 读到的正文当场迁进 Text，下一次保存就固化进配置。
+	if f := strings.TrimSpace(c.Prompt.File); f != "" {
+		text, err := prompt.Load(c.Prompt.Mode, f)
 		if err != nil {
 			return err
 		}
-		c.PromptText = text
+		c.PromptText, c.Prompt.Text = text, text
+		return nil
 	}
+	// 两者都空 = 内置默认（与面板「留空用内置默认」的口径一致）。
+	text, err := prompt.Load(c.Prompt.Mode, "")
+	if err != nil {
+		return err
+	}
+	c.PromptText = text
 	return nil
 }
 
@@ -553,60 +583,11 @@ func ParseBody(base *Config, raw []byte) (*Config, error) {
 	return c, nil
 }
 
-// RestartFields 列出改了也不会热生效的字段。
+// 所有配置项都热生效：保存即改，没有「改了要重启」的字段。
 //
-// 排程整段都在这里：签到时点/开关/周期刷新是 scheduler 启动时读的（没有运行时 setter），
-// 面板如实提示"改动需重启"，而不是假装立即生效。会话 GC 周期同理。
-func RestartFields(bound, next *Config) []string {
-	out := []string{}
-	if bound == nil || next == nil {
-		return out
-	}
-	if next.Listen != bound.Listen {
-		out = append(out, "listen")
-	}
-	if next.AuthDir != bound.AuthDir {
-		out = append(out, "auth_dir")
-	}
-	if next.StateFile != bound.StateFile {
-		out = append(out, "state_file")
-	}
-	if !slices.Equal(next.Schedule.CheckinHours, bound.Schedule.CheckinHours) {
-		out = append(out, "schedule.checkin_hours")
-	}
-	if !slices.Equal(next.Schedule.KeepaliveHours, bound.Schedule.KeepaliveHours) {
-		out = append(out, "schedule.keepalive_hours")
-	}
-	if next.Schedule.CheckinEnabled != bound.Schedule.CheckinEnabled {
-		out = append(out, "schedule.checkin_enabled")
-	}
-	if next.Schedule.KeepaliveEnabled != bound.Schedule.KeepaliveEnabled {
-		out = append(out, "schedule.keepalive_enabled")
-	}
-	if next.Schedule.BalanceRefreshEnabled != bound.Schedule.BalanceRefreshEnabled ||
-		next.Schedule.BalanceRefreshMinutes != bound.Schedule.BalanceRefreshMinutes {
-		out = append(out, "schedule.balance_refresh")
-	}
-	if next.SessionSticky.GCInterval != bound.SessionSticky.GCInterval {
-		out = append(out, "session_sticky.gc_interval")
-	}
-	// 请求归档整段是启动时建的（reqlog.New 之后不再重配）；request_client_info 是热项，不在此列。
-	if next.Logging.RequestArchiveEnabled != bound.Logging.RequestArchiveEnabled ||
-		next.Logging.RequestArchiveDir != bound.Logging.RequestArchiveDir ||
-		next.Logging.RequestArchiveRetentionDays != bound.Logging.RequestArchiveRetentionDays ||
-		next.Logging.RequestArchiveMaxMB != bound.Logging.RequestArchiveMaxMB {
-		out = append(out, "logging.request_archive")
-	}
-	// 域名自动跟进的开关与周期：ticker 是启动时起的，改周期要重启；
-	// 开/关同理（只影响是否起这个 goroutine）。agent_host 那两个是热项（applyUpstream 里生效）。
-	if next.Upstream.HostDiscovery != bound.Upstream.HostDiscovery {
-		out = append(out, "upstream.host_discovery")
-	}
-	if next.Upstream.HostDiscoveryHours != bound.Upstream.HostDiscoveryHours {
-		out = append(out, "upstream.host_discovery_hours")
-	}
-	return out
-}
+// 每个子系统都提供了运行时 setter，保存路径（cmd/server/main.go 的 SaveConfig 闭包）里逐个下发：
+// 池限制、运行期设置、出站身份/超时、会话粘性与 GC、排程时点/开关/余额周期、请求归档、
+// 使用台账、池状态文件、凭证目录、域名自动跟进、监听地址。所以这里不再有需要「提示重启」的清单。
 
 // SaveFile 原子写入配置。api_key 就写面板/文件当前的值——单一来源，不搞第二份。
 func SaveFile(path string, c *Config) error {

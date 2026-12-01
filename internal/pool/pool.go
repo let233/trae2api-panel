@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -120,8 +121,8 @@ type entry struct {
 	degradeCount  int
 	breakerStreak int
 	softStreak    int // 软限流退避档位（429/404）
-	// sessionDeadFails 连续 session 失效计数（持久化：重启不该给故障号免费重试）。
-	// 上游偶发 401 不代表号真死，连续 sessionDeadThreshold 次才禁用，见 NoteSessionDead。
+	// sessionDeadFails 是旧版本「连续 N 次 session 失效才禁用」留下的计数，现已不累加
+	// （凭证级失效一次性封禁，见 BanCredential）。字段保留只为读得动老状态文件。
 	sessionDeadFails int
 	// 在途请求数（不持久化：重启即在途归零，没有需要恢复的在途请求）。
 	inFlight int
@@ -323,10 +324,31 @@ func (p *Pool) Add(a *auth.Auth) {
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[a.UID]; ok {
 		e.a = a // 保留 credits/cooling 状态
+		// 这个号之前是因为「凭证失效」被下线的，现在带着新凭证进来了（重新加号或导入）——再接着
+		// 禁用只会让人以为加号没生效。判据是「有没有可用凭证」，不再要求必须有 refreshToken：
+		// 参考项目 add_account 的号可以只有 Token，那种号签到/查积分照样正常。
+		if e.disabled && credentialBan(e.reason) &&
+			(strings.TrimSpace(a.JWT()) != "" || strings.TrimSpace(a.RefreshTokenValue()) != "") {
+			e.disabled = false
+			e.reason = ""
+			e.until = time.Time{}
+			log.Printf("[pool] uid=%s 带着新 refreshToken 回来了，已自动恢复启用（原下线原因：%s）", a.UID, "凭证失效")
+		}
+		p.saveLocked()
 		return
 	}
 	p.byUID[a.UID] = &entry{a: a}
 }
+
+// credentialBan 判断下线原因是不是「凭证不可用」这一类（这类才该被一次成功登录/导入解除）。
+func credentialBan(reason string) bool {
+	return strings.Contains(reason, "重新登录") || strings.Contains(reason, "refreshToken")
+}
+
+// ReasonNoRefresh 与 upstream 侧的口径一致：只有 refreshToken 的号换不出新票，处置只有「重新登录」一条。
+// 保留常量给手动下线/测试用——**不再据此自动扫号**：加号模型已改成 Token 为主凭证
+// （参考项目 src/auth.py:1760 add_account），没有 refreshToken 的号是正常号，不是坏号。
+const ReasonNoRefresh = "没有 refreshToken（只有 accessToken，换不出新票），需重新登录后导入"
 
 // SyncToDir 用最新扫描结果对齐池：新账号加入、消失的账号剔除（状态保留）。
 func (p *Pool) SyncToDir(auths []*auth.Auth) {
@@ -749,36 +771,41 @@ func (p *Pool) Disable(uid, reason string) {
 	p.saveLocked()
 }
 
-// sessionDeadThreshold 连续 session 失效（ErrSessionDead）达到该次数才永久禁用。
-// 一次 401 多是上游抖动或瞬时鉴权失败，见到就杀号会让可用账号凭空下线（WorkBuddy
-// 那边一次性禁用号里全是这类误判）。连续失败才判定号真死；期间任何一次刷新/调用成功
-// 都会 ClearSessionDead 清零，误判的号自己回来。
-const sessionDeadThreshold = 3
-
-// SessionDeadThreshold 暴露连续失效的禁用阈值（日志与文档引用）。
-func SessionDeadThreshold() int { return sessionDeadThreshold }
-
-// NoteSessionDead 记一次 session 失效；连续达阈值才禁用。
-// 返回 true 表示本次触发禁用（调用方据此打日志）。
-func (p *Pool) NoteSessionDead(uid string) bool {
+// BanCredential 因**凭证级失效**立即下线账号（401 / 换票被上游拒绝）。
+//
+// 为什么不再数次数：refreshToken 被轮换过、或与设备密钥对不上之后，这个号的**每一次**
+// 换票都只会回同一个 401 —— 数到第 3 次除了多耗两轮上游请求、把「该重登了」这个结论
+// 拖后几十分钟，没有任何收益。凭证级 401 是确定性的结论，不是抖动；真正的抖动是
+// 429/4008/5xx，走 CooldownSoft / NoteError 的退避路径，不进这里。
+//
+// 返回 true 表示本次是新下线（调用方据此打日志，避免每轮重复刷同一条）。
+func (p *Pool) BanCredential(uid, reason string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
-	if !ok {
+	if !ok || !p.banEntryLocked(e, reason) {
 		return false
 	}
-	e.sessionDeadFails++
-	if e.sessionDeadFails < sessionDeadThreshold {
-		p.saveLocked()
-		return false
-	}
-	e.disabled = true
-	e.reason = "session dead"
 	p.saveLocked()
 	return true
 }
 
-// ClearSessionDead 清零连续失效计数（刷新/调用成功即调用）。
+// banEntryLocked 只改条目状态、不落盘（调用方按需要决定何时 saveLocked）。
+func (p *Pool) banEntryLocked(e *entry, reason string) bool {
+	if e == nil || e.disabled {
+		return false
+	}
+	e.disabled = true
+	e.reason = reason
+	// 旧版本累计的「连续失效计数」已经没有意义（不再有阈值），顺手清掉免得面板上
+	// 还挂着一个不会变的数字。
+	e.sessionDeadFails = 0
+	e.until = time.Time{} // 禁用优先于冷却：解禁后不该被旧冷却继续挡着
+	return true
+}
+
+// ClearSessionDead 清零旧版本留下的「连续失效计数」（刷新/调用成功时调用）。
+// 立即封禁之后这个计数不再累加，留着这条只是为了把老状态文件里的残留数字清干净；
 // 计数本来为 0 时不写状态文件，避免热路径每请求落盘。
 func (p *Pool) ClearSessionDead(uid string) {
 	p.mu.Lock()
@@ -1144,6 +1171,65 @@ func (p *Pool) saveLocked() {
 	if err := safefile.WriteKeep(p.stateFp, raw, 0o600); err != nil {
 		log.Printf("[pool] 状态落盘失败（冷却/禁用标记可能在重启后丢失）: %v", err)
 	}
+}
+
+// SetStateFile 热改状态文件路径：先把当前状态写进新路径，再把新路径里的状态
+// 合并进内存（只覆盖运行态字段，凭证指针沿用内存里的）。面板保存 state_file 后调用，
+// 无需重启。
+func (p *Pool) SetStateFile(path string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if path == "" || path == p.stateFp {
+		return nil
+	}
+	p.stateFp = path
+	p.saveLocked() // 先把当前状态写进新路径，别丢冷却/积分
+	if err := p.mergeStateLocked(); err != nil {
+		return err
+	}
+	log.Printf("[pool] 状态文件已热切换为 %s", path)
+	return nil
+}
+
+// mergeStateLocked 把当前 stateFp 里的运行态合并进已有账号。
+// 只认内存里已有的 UID：state 文件不是账号来源（凭证在 auths 目录），
+// 凭空多出来的 UID 只会造出没有凭证的占位条目，必须跳过。
+func (p *Pool) mergeStateLocked() error {
+	raw, err := safefile.Read(p.stateFp, validStateFile)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil // 新路径还没文件，当前内存状态就是最新
+		}
+		return err
+	}
+	var sf stateFile
+	if err := json.Unmarshal(raw, &sf); err != nil {
+		return err
+	}
+	for uid, s := range sf.Accounts {
+		e := p.byUID[uid]
+		if e == nil {
+			continue
+		}
+		e.credits = s.Credits
+		e.creditsTotal = s.CreditsTotal
+		e.expire = s.Expire
+		e.expireCredits = s.ExpireCredits
+		e.disabled = s.Disabled
+		e.paused = s.Paused
+		e.reason = s.Reason
+		e.until = s.Until
+		e.coolUntil = s.CoolUntil
+		e.coolReason = s.CoolReason
+		e.breakerStreak = s.Breaker
+		e.softStreak = s.Soft
+		e.degradeCount = s.Degrade
+		e.sessionDeadFails = s.SessDead
+		e.unit = s.Unit
+		e.usedUSD = s.UsedUSD
+		e.limitUSD = s.LimitUSD
+	}
+	return nil
 }
 
 // validStateFile 状态文件可用口径：能解析成 stateFile 才算（半截 JSON 不算）。

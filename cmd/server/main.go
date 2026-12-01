@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -19,6 +20,7 @@ import (
 	"traework2api/internal/auth"
 	"traework2api/internal/panel"
 	"traework2api/internal/pool"
+	"traework2api/internal/prompt"
 	"traework2api/internal/reqlog"
 	"traework2api/internal/scheduler"
 	"traework2api/internal/server"
@@ -58,6 +60,8 @@ func applyUpstream(up *upstream.Client, c *Config) {
 		time.Duration(c.Upstream.IdleTimeoutSeconds)*time.Second,
 	)
 	upstream.SetIdentity(c.Upstream.UserAgent, c.Upstream.ClientVersion)
+	// 换票 client_id：留空回落内置 TRAE.stable；热改后下一枚票立刻用新值。
+	up.SetClientID(c.Upstream.ClientID)
 	upstream.SetDevice(c.Upstream.DeviceBrand, c.Upstream.OsVersion)
 	// TLS 指纹：空 = 内置默认（chrome_133）。值非法只记日志不拦启动 ——
 	// 这一层是「更像客户端」的增强，不该成为起不来的单点。
@@ -132,12 +136,15 @@ func main() {
 	}
 	log.Printf("loaded %d account(s) from %s", len(auths), cfg.AuthDir)
 
-	bound := cfg.Clone()
 	var cfgMu sync.Mutex
 
 	p := pool.New(cfg.StateFile)
 	p.ApplyLimits(limitsOf(cfg))
 	p.SyncToDir(auths) // 对齐：剔除 state.json 中已删除 auth 文件的幽灵账号
+	// 这里以前会把「只有 accessToken、没有 refreshToken」的号一启动就全下线。加号改成 Token
+	// 直存之后（参考项目 src/auth.py:1760 add_account），那种号是**正常号**：ug 族接口
+	// （签到/积分）只认 Authorization 里的 Cloud-IDE-JWT，refreshToken 只是给换票用的可选字段。
+	// 所以不再扫、不再自动下线——否则刚从面板加进来的号会被自己踢出池子。
 
 	// 用量台账：进程内累计 + 防抖原子落盘，面板「用量」视图读它。
 	usagePath := usagePathFor(cfg.StateFile)
@@ -173,6 +180,8 @@ func main() {
 	})
 	defer sess.Stop()
 
+	// pn 先声明：scheduler 的探活回调与面板的 SaveConfig 闭包都要用，赋值在下面。
+	var pn *panel.Panel
 	sch := scheduler.New(scheduler.Config{
 		Pool:                   p,
 		Upstream:               up,
@@ -181,6 +190,7 @@ func main() {
 		CheckinEnabled:         cfg.Schedule.CheckinEnabled,
 		KeepaliveEnabled:       cfg.Schedule.KeepaliveEnabled,
 		BalanceRefreshInterval: cfg.BalanceRefreshInt,
+		ProbeCredential:        func(a *auth.Auth) error { return pn.ProbeCredential(a) },
 	})
 
 	h := server.NewHandler(server.Config{
@@ -196,20 +206,54 @@ func main() {
 		RequestLog:        rlog,
 		RequestClientInfo: cfg.Logging.RequestClientInfo,
 	})
-	var pn *panel.Panel // 先声明：SaveConfig 闭包里要调 pn.ApplyAPIKey，赋值在这之后
+
+	// 监听做成热项：显式 net.Listen 而不是 ListenAndServe，改配置时换一条监听、
+	// 在途连接不受影响，不用重启进程。serveOn 在 SaveConfig 里也会用到。
+	var lnMu sync.Mutex
+	var ln net.Listener
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 30 * time.Second}
+	serveOn := func(addr string) error {
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			return err
+		}
+		lnMu.Lock()
+		old := ln
+		ln = l
+		lnMu.Unlock()
+		if old != nil {
+			_ = old.Close() // 旧监听停掉；已建立的在途连接继续跑完
+		}
+		go func() {
+			if err := srv.Serve(l); err != nil && err != http.ErrServerClosed {
+				log.Printf("http: %v", err)
+			}
+		}()
+		host := addr
+		if strings.HasPrefix(host, ":") {
+			host = "127.0.0.1" + host
+		}
+		log.Printf("traework2api listening on %s (api_key=%v) panel http://%s/panel/", addr, cfg.APIKey != "", host)
+		return nil
+	}
+
 	pn = panel.New(panel.Config{
-		Pool:       p,
-		Upstream:   up,
-		Scheduler:  sch,
-		AuthDir:    cfg.AuthDir,
-		APIKey:     cfg.APIKey,
-		BindAll:    bindsAllInterfaces(cfg.Listen),
-		Version:    appVersion,
-		Logs:       logs,
-		Models:     h.Models,
+		Pool:      p,
+		Upstream:  up,
+		Scheduler: sch,
+		AuthDir:   cfg.AuthDir,
+		APIKey:    cfg.APIKey,
+		BindAll:   bindsAllInterfaces(cfg.Listen),
+		Version:   appVersion,
+		Logs:      logs,
+		Models:    h.Models,
+		// 模型测速：打本进程自己的 /v1/chat/completions（走完整链路，不是直连上游）。
+		TestModel:  panelModelTest(cfg),
 		Usage:      rec,
 		RequestLog: rlog,
-		ConfigPath: *cfgPath,
+		// 配置页的「填入内置默认」按钮用它：默认稿要能在浏览器里填进文本框再改。
+		DefaultPrompt: prompt.Default,
+		ConfigPath:    *cfgPath,
 		LoadConfig: func() (any, error) {
 			cfgMu.Lock()
 			defer cfgMu.Unlock()
@@ -230,9 +274,9 @@ func main() {
 			if err := SaveFile(path, next); err != nil {
 				return nil, err
 			}
+			oldListen := cfg.Listen // 换监听要拿改之前的值比对，*cfg = *next 之后两者必然相等
 			*cfg = *next
-			// 热生效：池参数、运行期设置、出站身份/超时、会话粘性开关。
-			// 排程（时点/开关/余额周期）不走这里，如实报"需重启"（RestartFields）。
+			// 全量热生效：配置项没有「改了要重启」的，保存即生效。
 			p.ApplyLimits(limitsOf(next))
 			h.ApplyRuntime(server.Runtime{
 				DefaultModel: next.DefaultModel,
@@ -243,10 +287,43 @@ func main() {
 			})
 			pn.ApplyAPIKey(next.APIKey) // 面板自己也认新密钥，否则保存完就把自己挡在门外
 			applyUpstream(up, next)
-			sess.Apply(session.Config{Enabled: next.SessionSticky.Enabled, TTL: next.SessionTTL})
-			// 来源记录开关是热项（每次请求现读）；归档段需重启，由 RestartFields 如实报出。
+			sess.Apply(session.Config{
+				Enabled:    next.SessionSticky.Enabled,
+				TTL:        next.SessionTTL,
+				GCInterval: next.SessionGCInterval,
+			})
+			sch.Apply(scheduler.Config{
+				Pool:                   p,
+				Upstream:               up,
+				CheckinHours:           next.Schedule.CheckinHours,
+				KeepaliveHours:         next.Schedule.KeepaliveHours,
+				CheckinEnabled:         next.Schedule.CheckinEnabled,
+				KeepaliveEnabled:       next.Schedule.KeepaliveEnabled,
+				BalanceRefreshInterval: next.BalanceRefreshInt,
+				ProbeCredential:        func(a *auth.Auth) error { return pn.ProbeCredential(a) },
+			})
+			rlog.Apply(reqlog.Config{
+				Dir:           requestArchiveDir(next),
+				Enabled:       next.Logging.RequestArchiveEnabled,
+				RetentionDays: next.Logging.RequestArchiveRetentionDays,
+				MaxBytes:      int64(next.Logging.RequestArchiveMaxMB) << 20,
+			})
+			if err := rec.SetPath(usagePathFor(next.StateFile)); err != nil {
+				log.Printf("[usage] 台账热切换失败: %v", err)
+			}
+			if err := p.SetStateFile(next.StateFile); err != nil {
+				log.Printf("[pool] 状态文件热切换失败: %v", err)
+			}
+			pn.SetAuthDir(next.AuthDir)
+			up.SetHostDiscovery(next.Upstream.HostDiscovery,
+				time.Duration(next.Upstream.HostDiscoveryHours)*time.Hour)
 			h.SetRequestClientInfo(next.Logging.RequestClientInfo)
-			return RestartFields(bound, next), nil
+			if next.Listen != oldListen {
+				if err := serveOn(next.Listen); err != nil {
+					return []string{"listen"}, fmt.Errorf("监听 %s 失败: %w", next.Listen, err)
+				}
+			}
+			return nil, nil
 		},
 	})
 	h.MountPanel(pn)
@@ -261,25 +338,19 @@ func main() {
 	up.StartHostDiscovery(ctx, cfg.Upstream.HostDiscovery,
 		time.Duration(cfg.Upstream.HostDiscoveryHours)*time.Hour)
 
-	srv := &http.Server{
-		Addr:              cfg.Listen,
-		Handler:           h,
-		ReadHeaderTimeout: 30 * time.Second,
+	if err := serveOn(cfg.Listen); err != nil {
+		log.Fatalf("listen %s: %v", cfg.Listen, err)
 	}
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
-	}()
 
-	host := cfg.Listen
-	if strings.HasPrefix(host, ":") {
-		host = "127.0.0.1" + host
+	<-ctx.Done()
+	lnMu.Lock()
+	l := ln
+	lnMu.Unlock()
+	if l != nil {
+		_ = l.Close()
 	}
-	log.Printf("traework2api listening on %s (api_key=%v) panel http://%s/panel/", cfg.Listen, cfg.APIKey != "", host)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("http: %v", err)
-	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx)
 	log.Printf("bye")
 }

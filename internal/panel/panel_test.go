@@ -164,6 +164,7 @@ func TestLoginWrites0600AndHidesToken(t *testing.T) {
 	up := upstream.New()
 	up.HTTP = srv.Client()
 	up.OAuthHost = srv.URL
+	up.UgHost = srv.URL // 换票走 ug 域（CN 首试），假上游必须在同一个 server 上
 	dir := t.TempDir()
 	pl := pool.New("")
 	p := New(Config{Pool: pl, Upstream: up, AuthDir: dir, APIKey: "k", Logs: NewRing(20)})
@@ -181,9 +182,18 @@ func TestLoginWrites0600AndHidesToken(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &start); err != nil || !strings.Contains(start.URL, "machine_id=") {
 		t.Fatal(rec.Body)
 	}
+	// 回调按真实授权页的形状来：userJwt 里带 Token（Cloud-IDE-JWT）与 RefreshToken。
+	// 只带 refreshToken 的老回调在新模型下没有凭证可用——加号不再换票，见 credential_add.go。
+	jwtParam, _ := json.Marshal(map[string]any{
+		"Token": access, "RefreshToken": refresh, "TokenExpireAt": 1786805537000,
+	})
+	// 这里 access 只是一串占位符（不是真 JWT），uid 取不到就靠回调里的 userInfo——加号要求
+	// 「Token 或 User ID 至少给一个」，两者都没有就会 400（见 credential_add.go）。
+	infoParam := `{"UserID":"user_1","ScreenName":"nick","TenantID":"ent"}`
 	body, _ := json.Marshal(map[string]string{
-		"id":       start.ID,
-		"callback": "http://127.0.0.1:18080/authorize?refreshToken=" + refresh,
+		"id": start.ID,
+		"callback": "http://127.0.0.1:18080/authorize?userJwt=" + url.QueryEscape(string(jwtParam)) +
+			"&userInfo=" + url.QueryEscape(infoParam),
 	})
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest("POST", "/panel/api/login/finish", bytes.NewReader(body))
@@ -242,6 +252,7 @@ func TestLoginRejectsBadUID(t *testing.T) {
 	up := upstream.New()
 	up.HTTP = srv.Client()
 	up.OAuthHost = srv.URL
+	up.UgHost = srv.URL // 换票走 ug 域（CN 首试），假上游必须在同一个 server 上
 	dir := t.TempDir()
 	p := New(Config{Pool: pool.New(""), Upstream: up, AuthDir: dir, APIKey: "k"})
 	rec := httptest.NewRecorder()
@@ -481,18 +492,44 @@ func TestPanelServesUsageColumn(t *testing.T) {
 		{"/panel/app.js", "usage_hours"},
 		// 密钥可改 + 模型思考列：表头/字段名都在，别被后续重构静默丢掉。
 		{"/panel/", `name="api_key"`},
-		{"/panel/", "<th>思考</th>"},
+		// 思考不再是自己一列（表格改成了按通道分列的卡片），但渲染逻辑必须还在。
 		{"/panel/app.js", "function thinkCell("},
 		{"/panel/app.js", "reasoning_effort_config"},
+		// 模型列表按通道分列：容器、分组函数、测速视图与它的执行入口都在。
+		{"/panel/", `id="mdCols"`},
+		{"/panel/", `id="view-speed"`},
+		{"/panel/", `id="spRun"`},
+		{"/panel/app.js", "function mdGroupByFunction("},
+		{"/panel/app.js", "function mdColumnHtml("},
+		{"/panel/app.js", "async function runSpeedTest("},
+		// 模型卡片点一下复制名字；测速页的模型用可搜索下拉加入，而不是让人手打 ID。
+		{"/panel/app.js", "function copyText("},
+		{"/panel/app.js", "data-copy="},
+		{"/panel/", `id="spPick"`},
+		{"/panel/", `id="spPickList"`},
+		{"/panel/app.js", "function spPickFilter("},
+		{"/panel/app.js", "function spPickAdd("},
+		{"/panel/app.js", "function spMaxNote("},
+		{"/panel/app.js", "max_state"},
+		{"/panel/app.js", "Max 未生效"},
 		// 添加账号弹窗：复制链接旁的「在浏览器中打开」
 		{"/panel/", `id="btnOpenUrl"`},
 		{"/panel/app.js", "$('btnOpenUrl').onclick"},
-		// 添加账号弹窗的两条路径分 tab：两个主按钮都必须以 hidden 起步，
-		// 由 switchAddTab 按当前 tab 放出——否则又会回到「两个加入按钮并列抢主次」。
-		{"/panel/", `id="btnAddFinish" class="primary" hidden`},
-		{"/panel/", `id="btnRefreshLogin" class="primary" hidden`},
+		// 添加账号弹窗：只有**一个**主按钮（旧版两个并列抢主次），文案随 tab 变：
+		// token tab 是「加入账号」（凭证直加），browser tab 是「用回调加入」。
+		{"/panel/", `id="btnAddFinish" class="primary">加入账号`},
+		// 默认 tab 就是凭证直加：Token 多行输入框必须在首屏可见，用户不必先猜该点哪个 tab。
+		{"/panel/", `id="addToken"`},
+		{"/panel/", `data-tab="token">凭证直加`},
 		// radio 必须脱掉 input 的 100% 宽/内边距外壳，否则被撑成 58px 高、标签文字竖排。
 		{"/panel/", `input[type=radio] { width: auto; padding: 0;`},
+		// 系统提示词：配置页直接编辑正文，不再填文件路径。
+		{"/panel/", `name="prompt_text"`},
+		{"/panel/", `id="promptDefault"`},
+		{"/panel/", `id="promptCount"`},
+		{"/panel/app.js", `prompt_text: ['prompt', 'text']`},
+		{"/panel/app.js", "function promptCount("},
+		{"/panel/app.js", "prompt/default"},
 	} {
 		w := httptest.NewRecorder()
 		p.ServeHTTP(w, httptest.NewRequest("GET", c.path, nil))
@@ -659,44 +696,48 @@ func TestIsLoopbackIgnoresForwardedHeader(t *testing.T) {
 	}
 }
 
-// 回调里的 uid 未经上游确认时不许覆盖已有账号：uid 在 /panel/api/overview 里直接列着，
-// 不设这道闸就能拿自己的 refreshToken 顶掉任意账号的 auths 文件与池内凭证。
-func TestLoginRefusesUnverifiedUIDOverwrite(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/ExchangeToken") {
-			w.Write([]byte(`{"Result":{"Token":"attacker-at","RefreshToken":"attacker-rt","TokenExpireAt":1786805537}}`))
-			return
-		}
-		http.NotFound(w, r) // GetUserInfo 失败 → uid 只能来自回调
-	}))
+// 加号对「上游没确认」这条的处理换了口径（参考项目 src/auth.py:1760 add_account 同样不校验上游）：
+//
+//   - 盘上没有更新的凭证 → 正常入库。这是「重新加一个 Token 已过期的号」的必需路径：那批号的
+//     refreshToken 早就轮换失效，ExchangeToken 必回 20101，若还按「上游没确认就拒」办，号永远加不进来。
+//   - 盘上有更新且未过期的凭证 → 409 不覆盖。uid 在 /panel/api/overview 里直接列着，这道闸仍然挡着
+//     「拿过期票据顶掉一份好凭证」，但不再挡「同一枚 Token 重加」。
+func TestAddAccountOverwriteGate(t *testing.T) {
+	up, srv, exchanges := addFakeUpstream(t, "") // GetUserInfo 一律 404 → unverified
 	defer srv.Close()
-	up := upstream.New()
-	up.HTTP = srv.Client()
-	up.OAuthHost = srv.URL
 
 	dir := t.TempDir()
 	pl := pool.New("")
+	p := New(Config{Pool: pl, Upstream: up, AuthDir: dir, APIKey: "k", Logs: NewRing(20)})
+	token := jwtFor("victim", time.Now().Add(time.Hour).Unix())
+
+	// ① 旧凭证没有 TTL（老备份常态）→ 允许覆盖。
 	victimFile := filepath.Join(dir, "trae-victim.json")
 	if err := (&auth.Auth{UID: "victim", AccessToken: "old-at", RefreshToken: "old-rt", FilePath: victimFile}).SaveAtomic(); err != nil {
 		t.Fatal(err)
 	}
 	pl.Add(&auth.Auth{UID: "victim", AccessToken: "old-at", FilePath: victimFile})
-	p := New(Config{Pool: pl, Upstream: up, AuthDir: dir, APIKey: "k", Logs: NewRing(20)})
-	p.loginMu.Lock()
-	p.logins["sid"] = loginSession{Machine: "m", Device: "d", At: time.Now()}
-	p.loginMu.Unlock()
+	if uid, _, code, err := p.addCredential(addCred{Token: token, UserID: "victim"}); err != nil || uid != "victim" || code != http.StatusOK {
+		t.Fatalf("无 TTL 的旧凭证应允许重加：code=%d err=%v", code, err)
+	}
+	if raw, _ := os.ReadFile(victimFile); !bytes.Contains(raw, []byte(token)) {
+		t.Fatal("新 Token 没有落盘")
+	}
 
-	if _, _, code, err := p.completeLogin("sid", callbackCreds{Refresh: "attacker-rt", UID: "victim"}); err == nil || code != http.StatusBadRequest {
-		t.Fatalf("未确认的 uid 不该覆盖已有账号：code=%d err=%v", code, err)
+	// ② 盘上那份更新且未过期 → 409，文件一字不动。
+	newerFile := filepath.Join(dir, "trae-victim2.json")
+	if err := (&auth.Auth{UID: "victim2", AccessToken: "good-at", FilePath: newerFile,
+		ExpiresAt: time.Now().Add(720 * time.Hour).Unix()}).SaveAtomic(); err != nil {
+		t.Fatal(err)
 	}
-	raw, rerr := os.ReadFile(victimFile)
-	if rerr != nil {
-		t.Fatal(rerr)
+	stale := jwtFor("victim2", time.Now().Add(30*time.Minute).Unix())
+	if _, _, code, err := p.addCredential(addCred{Token: stale}); err == nil || code != http.StatusConflict {
+		t.Fatalf("盘上更新时应 409：code=%d err=%v", code, err)
 	}
-	if !bytes.Contains(raw, []byte("old-at")) || bytes.Contains(raw, []byte("attacker-at")) {
-		t.Fatalf("victim 的 auths 文件被改写: %s", raw)
+	if raw, _ := os.ReadFile(newerFile); !bytes.Contains(raw, []byte("good-at")) || bytes.Contains(raw, []byte(stale)) {
+		t.Fatalf("更新过的凭证被改写了: %s", raw)
 	}
-	if a := pl.AuthByUID("victim"); a == nil || a.AccessToken != "old-at" {
-		t.Fatal("池内凭证被替换")
+	if n := exchanges.Load(); n != 0 {
+		t.Fatalf("调了 %d 次 ExchangeToken", n)
 	}
 }

@@ -16,6 +16,10 @@ import (
 //go:embed defaultprompt.md
 var defaultPrompt string
 
+// Default 返回内置默认提示词正文。面板上「填入内置默认」按钮用它把默认值填进
+// 文本框，让用户在默认稿上改，而不是面对一片空白从头写。
+func Default() string { return defaultPrompt }
+
 // Degraded 降级提示词：误报处理用，刻意极简中性。
 const Degraded = "You are a helpful assistant. Respond in the user's language, follow the user's instructions, and be direct and concise."
 

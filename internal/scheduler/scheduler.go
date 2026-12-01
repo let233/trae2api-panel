@@ -23,8 +23,9 @@ import (
 
 // Config 调度器依赖。
 //
-// 时点集合与开关在 New 时定下（面板改排程要重启，见 RestartFields）：
-// 排程是低频且"改错代价大"的配置，做成热生效反而容易让人误判当前生效值。
+// 时点集合、开关与余额周期都能热改（面板保存后直接调 Apply，无需重启）：字段由
+// Apply 换入，正在跑的循环收到 reconfig 信号后重建下一次触发时刻与 ticker，
+// 不会继续拿旧配置跑。
 type Config struct {
 	Pool     *pool.Pool
 	Upstream *upstream.Client
@@ -37,6 +38,14 @@ type Config struct {
 
 	// BalanceRefreshInterval > 0 时按它周期刷余额（0 = 不启动）。
 	BalanceRefreshInterval time.Duration
+
+	// ProbeCredential 判断一枚 Token 上游还认不认（panel.probeCredential：签到状态 → 额度快照）。
+	//
+	// 保活用它做「token-first」兜底：换票被拒时先探 Token，Token 还活着就只丢那枚死票，
+	// 不把账号下线。导入来的号（票绑在别人设备上）换票必败，没有这一步就是每天自毁一批好号
+	// ——2026-12 真机踩到过：导入 26 个号后首轮保活把 3 个 ug 族仍然 200 的号下线了。
+	// 为 nil 时退回旧行为（换票被拒即下线）。
+	ProbeCredential func(a *auth.Auth) error
 }
 
 // 面板签到可辨识的账号状态。
@@ -58,6 +67,10 @@ type Scheduler struct {
 	// 不设闸就是每小时 3 次上游请求/号。按本地日期记，跨天自动放行。
 	grantMu   sync.Mutex
 	lastGrant map[string]string
+
+	// reconfig 配置热改信号：Apply 换完字段后非阻塞地发一个，正在跑的
+	// 主循环/余额循环/补签循环据此重建下一次触发时刻与 ticker。
+	reconfig chan struct{}
 }
 
 // New 构建。
@@ -68,7 +81,7 @@ func New(cfg Config) *Scheduler {
 	if len(cfg.KeepaliveHours) == 0 {
 		cfg.KeepaliveHours = []int{3}
 	}
-	return &Scheduler{cfg: cfg, lastGrant: map[string]string{}}
+	return &Scheduler{cfg: cfg, lastGrant: map[string]string{}, reconfig: make(chan struct{}, 1)}
 }
 
 // allHours 当前启用的全部触发时点（两个任务都关掉时为空 → 主循环无事可做）。
@@ -138,37 +151,85 @@ func nextFire(now time.Time, hours []int) time.Time {
 	return earliest
 }
 
-// Run 主循环，阻塞直到 ctx 取消；余额刷新另起一条 ticker（周期与整点无关）。
+// Apply 热改排程（时点、开关、余额周期、依赖）。面板保存配置后直接调，
+// 无需重启：字段换入后给正在跑的循环发一个 reconfig 信号，让它们按新配置重建。
+func (s *Scheduler) Apply(cfg Config) {
+	if len(cfg.CheckinHours) == 0 {
+		cfg.CheckinHours = []int{9}
+	}
+	if len(cfg.KeepaliveHours) == 0 {
+		cfg.KeepaliveHours = []int{3}
+	}
+	s.mu.Lock()
+	s.cfg = cfg
+	s.mu.Unlock()
+	s.notifyReconfig()
+}
+
+// notifyReconfig 非阻塞地发一个热改信号（容量 1，多次改只留一个，不必排队）。
+func (s *Scheduler) notifyReconfig() {
+	select {
+	case s.reconfig <- struct{}{}:
+	default:
+	}
+}
+
+// balanceInterval 当前余额刷新周期（0 = 不刷）。
+func (s *Scheduler) balanceInterval() time.Duration {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg.BalanceRefreshInterval
+}
+
+// checkinEnabled 当前签到开关。
+func (s *Scheduler) checkinEnabled() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg.CheckinEnabled
+}
+
+// Run 启动全部后台循环，阻塞直到 ctx 取消。
+//
+// 三条循环（整点主循环、余额周期、签到补签）都在这里拉起，并且都会监听 reconfig：
+// 面板改排程时 Apply 一发信号，它们立刻按新配置重建，不会继续拿旧配置跑。
 func (s *Scheduler) Run(ctx context.Context) {
-	s.mu.RLock()
-	balance := s.cfg.BalanceRefreshInterval
-	s.mu.RUnlock()
-	if balance > 0 {
-		go s.runBalanceLoop(ctx, balance)
-	}
-	s.mu.RLock()
-	checkinOn := s.cfg.CheckinEnabled
-	s.mu.RUnlock()
-	if checkinOn {
-		go s.runCheckinRetryLoop(ctx)
-	}
-	hours := s.allHours()
-	if len(hours) == 0 {
-		// 两个任务都关了：没有时点要等，直接躺到退出（别空转 nextFire）。
-		<-ctx.Done()
-		return
-	}
-	// 从**计划时点**推进而不是每轮 time.Now()：任务耗时跨过相邻两档时点时，用墙上时间
-	// 重算 nextFire 会看到「下一档已经过去」，直接跳到次日，把中间那档静默吞掉。
-	next := nextFire(time.Now(), hours)
+	go s.runBalanceLoop(ctx)
+	go s.runCheckinRetryLoop(ctx)
+	s.runHourlyLoop(ctx)
+}
+
+// runHourlyLoop 整点主循环：按当前启用的时点等到下一档，到点执行签到/保活。
+//
+// 从**计划时点**推进而不是每轮 time.Now()：任务耗时跨过相邻两档时点时，用墙上时间
+// 重算 nextFire 会看到「下一档已经过去」，直接跳到次日，把中间那档静默吞掉。
+func (s *Scheduler) runHourlyLoop(ctx context.Context) {
 	for {
+		hours := s.allHours()
+		if len(hours) == 0 {
+			// 两个任务都关了：没有时点要等。躺到热改或退出，别空转 nextFire。
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.reconfig:
+				continue
+			}
+		}
+		next := nextFire(time.Now(), hours)
 		timer := time.NewTimer(time.Until(next))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-s.reconfig:
+			// 时点/开关热改：重算下一次触发时刻，别用旧时点继续等。
+			timer.Stop()
 		case <-timer.C:
 			fired := next
+			timer.Stop()
+			hours = s.allHours()
+			if len(hours) == 0 {
+				continue
+			}
 			next = nextFire(fired, hours)
 			h := fired.Hour()
 			s.mu.RLock()
@@ -220,6 +281,19 @@ func (s *Scheduler) bumpCheckinDevice(uid string) {
 	}
 }
 
+// banIfDead 遇到凭证级失效（401 / 换票被拒 / 没有 refreshToken）就立刻下线这个号。
+//
+// 保活、签到换票、签到重试三条路径共用同一处置：这类错重试一百次结论都一样，
+// 留在池里只会每天多打一次上游、多刷一条同样的日志。
+func (s *Scheduler) banIfDead(uid string, err error, where string) {
+	if !upstream.IsCredentialDead(err) {
+		return
+	}
+	if s.cfg.Pool.BanCredential(uid, upstream.BanReason(err)) {
+		log.Printf("%s: uid=%s 凭证失效 — 已立即下线（重新登录后手工启用）", where, uid)
+	}
+}
+
 // isSessionDead 上游判定的「凭证失效」（401/1001 家族）：签到路径据此换票重试一次。
 func isSessionDead(err error) bool {
 	var ue *upstream.Error
@@ -260,6 +334,7 @@ func (s *Scheduler) checkinDue(now time.Time) bool {
 // 只在该签的时段扫：checkinRetryDue 挡掉计划时点之前的轮次，否则上游日切一过
 // （00:00）补签就把计划时点抢了，配置里写的几点从此不再生效。
 // ponytail: 固定 1 小时。要更密/更疏就把它做成配置项。
+// 监听 reconfig：开关一关就立刻停止补签，不用等下一个小时。
 func (s *Scheduler) runCheckinRetryLoop(ctx context.Context) {
 	t := time.NewTicker(checkinRetryInterval)
 	defer t.Stop()
@@ -267,24 +342,48 @@ func (s *Scheduler) runCheckinRetryLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-s.reconfig:
+			// 配置热改：开关/时点变了，下一轮按新配置判（不必等满一小时）。
 		case <-t.C:
-			if !s.checkinDue(time.Now()) {
-				continue
+			if s.checkinEnabled() && s.checkinDue(time.Now()) {
+				s.RunCheckinNow()
 			}
-			s.RunCheckinNow()
 		}
 	}
 }
 
-// runBalanceLoop 周期刷新余额；interval 由配置决定（<=0 时调用方不启动）。
-func (s *Scheduler) runBalanceLoop(ctx context.Context, interval time.Duration) {
-	t := time.NewTicker(interval)
-	defer t.Stop()
+// runBalanceLoop 周期刷新余额；周期由配置决定（<=0 时不 tick，只等热改）。
+//
+// 监听 reconfig：周期或开关一改就重建 ticker；从「开着」改成「关闭」时停掉 ticking
+// 但保持存活，等用户再打开时能立刻恢复——退出 loop 就再也没人能把它拉起来了。
+func (s *Scheduler) runBalanceLoop(ctx context.Context) {
+	var ticker *time.Ticker
+	var ch <-chan time.Time
+	defer func() {
+		if ticker != nil {
+			ticker.Stop()
+		}
+	}()
+	if d := s.balanceInterval(); d > 0 {
+		ticker = time.NewTicker(d)
+		ch = ticker.C
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-s.reconfig:
+			if ticker != nil {
+				ticker.Stop()
+				ticker = nil
+			}
+			if d := s.balanceInterval(); d > 0 {
+				ticker = time.NewTicker(d)
+				ch = ticker.C
+			} else {
+				ch = nil
+			}
+		case <-ch:
 			s.RunBalanceRefresh()
 		}
 	}
@@ -387,7 +486,9 @@ func (s *Scheduler) byUrgency() []string {
 			continue
 		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
-		if a == nil || a.RefreshTokenValue() == "" {
+		// 判据是 **Token**，不是 refreshToken：签到只吃 Cloud-IDE-JWT（ug 族接口不签名），
+		// 只有 Token 的号（Trae2api-cn 里 add_account 的标准形态）照样能签到。
+		if a == nil || strings.TrimSpace(a.JWT()) == "" {
 			continue
 		}
 		// 国际号没有签到接口（EpCheckin* 在国际域全 404），本就不该进签到队列。
@@ -471,8 +572,9 @@ func (s *Scheduler) CheckinUID(uid string) (CheckinResult, error) {
 		return res, ErrDisabled
 	}
 	a := s.cfg.Pool.AuthByUID(uid)
-	if a == nil || a.RefreshTokenValue() == "" {
-		return res, fmt.Errorf("no refresh token")
+	// 只认 Token：签到走 ug 接口，Authorization 就是这枚 Cloud-IDE-JWT，与换票无关。
+	if a == nil || strings.TrimSpace(a.JWT()) == "" {
+		return res, fmt.Errorf("这个号没有可用的 Token（cloudIdeJwt），无法签到：到面板「添加账号」粘贴新的 Token")
 	}
 	// 国际号：没有签到接口（国际域 EpCheckin* 全 404，2026-10-02 实测），按「上游未开」跳过，
 	// **不当失败**。守卫放这一处而不是各调用方：签到入口有三个（面板单号按钮直接调、
@@ -493,8 +595,13 @@ func (s *Scheduler) CheckinUID(uid string) (CheckinResult, error) {
 	// 问题会让下面的 status 调用如实暴露，那条错误信息比「刷新失败」更贴题。
 	// 但**真刷了就得落盘**：上游此时已轮换 refreshToken，盘上留旧票的话，进程在下次成功
 	// 刷新前重启 → 该号被判 session 失效并自动禁用（要人工重登）。
-	if refreshed, err := s.cfg.Upstream.RefreshTokenIfNeeded(a, checkinRefreshSkew); err != nil {
+	// token-only 号没有 refreshToken 可换：预刷新整段跳过（它对换票的报错只会把人误导成
+	// 「签到失败」）。Token 真过期时下面的 status 会如实回 401，走「换票重试」那条路，
+	// 那时没有 RT 就是确定性失效，照常下线并提示去重贴 Token。
+	if a.RefreshTokenValue() == "" {
+	} else if refreshed, err := s.cfg.Upstream.RefreshTokenIfNeeded(a, checkinRefreshSkew); err != nil {
 		log.Printf("checkin refresh %s: %v", uid, err)
+		s.banIfDead(uid, err, "checkin refresh")
 	} else if refreshed {
 		if serr := a.SaveAtomic(); serr != nil {
 			log.Printf("checkin refresh %s: 新票落盘失败: %v", uid, serr)
@@ -506,6 +613,7 @@ func (s *Scheduler) CheckinUID(uid string) (CheckinResult, error) {
 	if isSessionDead(serr) {
 		if rerr := s.cfg.Upstream.RefreshToken(a); rerr != nil {
 			log.Printf("checkin token refresh %s: %v", uid, rerr)
+			s.banIfDead(uid, rerr, "checkin token refresh")
 		} else {
 			// RefreshToken 一定轮换了票，同样必须落盘（理由同上）。
 			if serr := a.SaveAtomic(); serr != nil {
@@ -659,11 +767,20 @@ func (s *Scheduler) CatchUp() {
 	}
 }
 
+// probeToken 有注入就用注入的探活，没有则视为「探不了」（退回旧行为：换票被拒即下线）。
+func (s *Scheduler) probeToken(a *auth.Auth) error {
+	if s.cfg.ProbeCredential == nil {
+		return errors.New("no probe")
+	}
+	return s.cfg.ProbeCredential(a)
+}
+
 // RunRefreshNow 立即对所有账号刷新 token（保活：不看剩余有效期，每天无条件刷一遍）。
 //
 // 为什么不按 RefreshSkew 只刷快过期的：access token 活 14 天，按「过期前 24h」刷等于
 // refresh token 链十天半个月没人碰；上游一旦让它过期就只能重登（掉线）。
-// session 失效不立刻杀号：连续 SessionDeadThreshold 次才禁用，成功即清零。
+// 凭证级失效（401 / 换票被拒）**立即**禁用账号：这类票已经废了，再刷多少次都是同一个
+// 401，早一轮下线就少一轮无效上游调用，也让面板上的「需重登」尽早显形。
 func (s *Scheduler) RunRefreshNow() {
 	// 单飞：与签到同理，保活不该被两路同时跑（同一账号两次 ExchangeToken 会互相轮换掉票）。
 	if !s.refreshLock.TryLock() {
@@ -681,10 +798,16 @@ func (s *Scheduler) RunRefreshNow() {
 		}
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
 			log.Printf("refresh %s: %v", st.UID, err)
-			var ue *upstream.Error
-			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
-				if s.cfg.Pool.NoteSessionDead(st.UID) {
-					log.Printf("refresh %s: 连续 %d 次 session 失效 — 禁用", st.UID, pool.SessionDeadThreshold())
+			if upstream.IsCredentialDead(err) {
+				// token-first：换票被拒不等于凭证失效，先问 Token 本身还活不活。
+				if pErr := s.probeToken(a); pErr == nil {
+					log.Printf("refresh %s: Token 仍有效，只丢弃这枚换不动的 refreshToken", st.UID)
+					a.DropRefreshToken()
+					if serr := a.SaveAtomic(); serr != nil {
+						log.Printf("refresh %s drop RT save: %v", st.UID, serr)
+					}
+				} else if s.cfg.Pool.BanCredential(st.UID, upstream.BanReason(err)) {
+					log.Printf("refresh %s: 凭证失效 — 已立即下线（重新登录后手工启用）", st.UID)
 				}
 			}
 			continue

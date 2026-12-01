@@ -2,8 +2,8 @@ package upstream
 
 import (
 	"bufio"
-	"io"
 	"crypto/tls"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -180,7 +180,12 @@ func TestWireTransportHeaderOrderEndToEnd(t *testing.T) {
 	})}
 	req, _ := http.NewRequest(http.MethodPost, "https://"+ln.Addr().String()+"/api/agent/v3/llm_utils_chat", strings.NewReader(`{}`))
 	SOLOHeaders(req, nil, false)
-	go func() { resp, err := cl.Do(req); if err == nil { resp.Body.Close() } }()
+	go func() {
+		resp, err := cl.Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
 
 	raw := <-got
 	if raw == "" {

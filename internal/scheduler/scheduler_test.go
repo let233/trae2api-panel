@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -341,7 +343,9 @@ func TestRunRefreshRefreshesFreshTokenToo(t *testing.T) {
 	}
 }
 
-func TestRunRefreshSessionDeadNeedsThreeStrikes(t *testing.T) {
+func TestRunRefreshSessionDeadBansImmediately(t *testing.T) {
+	// 换票被上游 401 拒绝 ⇒ 这个 RT 已经废了（被轮换过 / 绑定别的设备）。
+	// 当场下线，别再用它去敲第二轮：结论不会变，只是把「该重登」这个信号拖后。
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(401)
 		w.Write([]byte(`{"code":20101,"msg":"login required"}`))
@@ -353,16 +357,14 @@ func TestRunRefreshSessionDeadNeedsThreeStrikes(t *testing.T) {
 
 	up := &upstream.Client{HTTP: srv.Client(), AgentHost: srv.URL, UgHost: srv.URL, OAuthHost: srv.URL, ClientID: upstream.ClientID}
 	s := New(Config{Pool: p, Upstream: up})
-	for i := 1; i <= 2; i++ {
-		s.RunRefreshNow()
-		if st, _ := p.Status("u1"); st.Disabled {
-			t.Fatalf("第 %d 次 session 失效就禁用了（一次 401 不该杀号）: %+v", i, st)
-		}
-	}
+
 	s.RunRefreshNow()
 	st, _ := p.Status("u1")
 	if !st.Disabled {
-		t.Errorf("连续 3 次 session 失效仍不禁用: %+v", st)
+		t.Fatalf("换票 401 未立即下线: %+v", st)
+	}
+	if st.Reason == "" {
+		t.Errorf("下线原因缺失: %+v", st)
 	}
 }
 
@@ -668,5 +670,49 @@ func TestCheckinRetryDueHonoursSchedule(t *testing.T) {
 			t.Errorf("%s: checkinDue(%s)=%v want %v（hours=%v）",
 				c.name, c.at.Format("15:04"), got, c.want, c.hours)
 		}
+	}
+}
+
+// TestRunRefreshKeepsAccountWhenTokenStillAlive 保活的 token-first 兜底：
+// 换票被 401 拒绝，但 ProbeCredential 说 Token 还活着（ug 族 200）⇒ 只丢死票，不下线。
+// 导入来的号票绑在原设备上，这是它们每天保活时的常态；按旧行为一轮就自毁一批好号。
+func TestRunRefreshKeepsAccountWhenTokenStillAlive(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(401)
+		w.Write([]byte(`{"code":20101,"msg":"login required"}`))
+	}))
+	defer srv.Close()
+
+	p := pool.New("")
+	path := filepath.Join(t.TempDir(), "trae-u1.json")
+	a := &auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999, ApiHost: srv.URL, FilePath: path}
+	if err := a.SaveAtomic(); err != nil {
+		t.Fatal(err)
+	}
+	p.Add(a)
+
+	up := &upstream.Client{HTTP: srv.Client(), AgentHost: srv.URL, UgHost: srv.URL, OAuthHost: srv.URL, ClientID: upstream.ClientID}
+	probed := 0
+	s := New(Config{Pool: p, Upstream: up, ProbeCredential: func(x *auth.Auth) error {
+		probed++
+		return nil // Token 仍然可用
+	}})
+
+	s.RunRefreshNow()
+	if probed != 1 {
+		t.Fatalf("探活次数=%d，期望 1", probed)
+	}
+	if st, _ := p.Status("u1"); st.Disabled {
+		t.Fatalf("Token 仍有效却被下线: %+v", st)
+	}
+	if a.RefreshTokenValue() != "" {
+		t.Fatalf("换不动的 refreshToken 没丢掉: %q", a.RefreshTokenValue())
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"refreshToken": ""`) {
+		t.Fatalf("盘上仍留着死票: %s", raw)
 	}
 }

@@ -23,6 +23,7 @@
     "idle_timeout_seconds": 300,
     "user_agent": "",
     "client_version": "",
+    "client_id": "",
     "device_brand": "",
     "os_version": "",
     "host_discovery": true,
@@ -50,6 +51,6 @@
   },
   "prompt": {
     "mode": "passthrough",
-    "file": ""
+    "text": ""
   }
 }

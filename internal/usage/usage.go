@@ -296,6 +296,26 @@ func (r *Recorder) load() error {
 	return nil
 }
 
+// SetPath 热改用量台账文件：先把现有桶落进旧路径，再切到新路径并读入。
+// 面板保存 state_file 后调用，无需重启。新文件读不出来时从零开始（坏文件已备份），
+// 但路径仍切到新值，后续落盘继续写新文件，不会把用户改的路径悄悄改回去。
+func (r *Recorder) SetPath(path string) error {
+	if r == nil || path == "" || path == r.path {
+		return nil
+	}
+	r.flush(true)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.path = path
+	r.buckets = make(map[string]*bucket)
+	r.dirty = false
+	if err := r.load(); err != nil {
+		log.Printf("[usage] 新台账 %s 读取失败（已备份坏文件，从零开始）: %v", path, err)
+	}
+	log.Printf("[usage] 台账文件已热切换为 %s（%d 个桶）", path, len(r.buckets))
+	return nil
+}
+
 // flush 把内存快照落盘（force=false 时只在有变更时写）。
 //
 // 全程持锁，直到 rename 结束——写 tmp 与替换必须与其它 flush 互斥：tmp 是**固定名**
