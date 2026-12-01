@@ -104,7 +104,7 @@ Traework2API 是一个自托管的 **OpenAI 兼容反向代理网关**，把 Tra
 - **`refreshToken` 被空值覆盖（真事故）**：用别的键名（`refresh_token` / `refresh` / `rt`）导进来的凭证解析出空票，一次签到成功后 `SaveAtomic` 就把盘上唯一那枚票覆盖成 `""`，这个号从此永久「no refreshToken」——而用户翻文件明明看得到票。现在落盘前先与盘上那份对齐（`adoptDiskSecretsLocked`）：内存里为空的字段**不许**抹掉盘上非空的值；只有用户显式要求（`DropRefreshToken`）才允许扔掉那枚死票，且本次落盘不许从盘上把它复活。
 - **启动即下线「只有 accessToken」的号**：加号改成 Token 直存之后，这种号是**正常号**（ug 族接口只认 `Authorization` 里的 Cloud-IDE-JWT），不再扫、不再自动下线——否则刚从面板加进来的号会被自己踢出池子。
 - **国际号的域名被顶掉**：换票前写一遍 domain、落盘前又硬写一遍 `trae.cn`，后一遍把国际号的域名顶掉，`GetUserInfo` 打到国内域名上就成了「上游没返回可用 UserID」。抽 `loginRealmHosts` 只算一次。
-- **登录页与换票的 `client_id` 必须同档**：`auth_from` 写成 solo，签出来的就是「SOLO 线签发的票」，换票恒 `10101`。两边统一走 `p.clientID()`（面板可热改，留空回落内置 `ono9krqydwx5` / `TRAE.stable`），不一致的话刚登录完换票就报「ClientID 不匹配」。
+- **登录页与换票的 `client_id` 必须同档**：`auth_from` 写成 solo，签出来的就是「SOLO 线签发的票」，换票恒 `10101`。两边统一走 `p.clientID()`（面板可热改，留空回落内置 `ono9krqynydwx5` / `TRAE.stable`），不一致的话刚登录完换票就报「ClientID 不匹配」。
 - **拿 `GetUserInfo` 判号死活 → 好号被误下线**：2026-12 真机踩到——导入 26 个号后首轮保活把 3 个 ug 族仍回 200 的号下线了。保活、签到换票、重试三条路径现在共用 token-first 兜底（scheduler 注入 `ProbeCredential`）。
 - **凭证级失效不再数次数**：`sessionDeadThreshold = 3` 已删。refreshToken 被轮换或与设备密钥对不上之后，每一次换票都只会回同一个 401，数到第 3 次除了多耗两轮上游请求、把「该重登了」这个结论拖后几十分钟，没有任何收益。旧状态文件里的残留计数会在刷新 / 调用成功时清掉。
 - **配置保存误报「需重启」/ 白切一次归档写线程**：`ParseBody` 的结果比对口径不一致，每次保存都误报一条。随 `RestartFields` 一起消失。
